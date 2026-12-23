@@ -2336,3 +2336,54 @@ fn a_case_name_is_held_until_the_download_that_took_it_ends() {
     f.scheduler.drain();
     assert!(!f.scheduler.holds_case_name("a.txt"));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_within_root_delete_never_removes_through_a_linked_folder() {
+    let files = LocalFiles::new("alias-delete");
+    let root = files.0.join("dest");
+    std::fs::create_dir_all(root.join("real")).expect("real folder");
+    std::os::unix::fs::symlink("real", root.join("alias")).expect("alias");
+    let (kept, gone, link) = (root.join("real/f"), root.join("real/g"), root.join("link"));
+    std::fs::write(&kept, b"kept").expect("kept");
+    std::fs::write(&gone, b"gone").expect("gone");
+    std::os::unix::fs::symlink("real/f", &link).expect("file link");
+    for mode in [
+        localfs::SymlinkMode::WithinRoot,
+        localfs::SymlinkMode::Error,
+    ] {
+        let mut f = Fixture::new(true, false);
+        let scheduler = Arc::get_mut(&mut f.scheduler).expect("exclusive fixture");
+        scheduler.request.local_root = root.clone();
+        scheduler.request.links = transfer::LinkPolicy::from_flag_and_mode(true, mode, &root);
+        f.scheduler
+            .delete_local_file(&root.join("alias/f"))
+            .expect("delete");
+        f.scheduler.drain();
+        assert!(kept.exists(), "{mode:?}");
+        assert_eq!((f.stats().skipped, f.stats().succeeded), (1, 0), "{mode:?}");
+        assert!(lock(&f.output.events).is_empty(), "{mode:?}");
+    }
+    // A path through no link is removed, and so is a link named itself,
+    // which leaves its target alone.
+    let mut f = Fixture::new(true, false);
+    let scheduler = Arc::get_mut(&mut f.scheduler).expect("exclusive fixture");
+    scheduler.request.local_root = root.clone();
+    scheduler.request.links =
+        transfer::LinkPolicy::from_flag_and_mode(true, localfs::SymlinkMode::WithinRoot, &root);
+    for path in [&gone, &link] {
+        f.scheduler.delete_local_file(path).expect("delete");
+    }
+    f.scheduler.drain();
+    assert!(!gone.exists() && link.symlink_metadata().is_err() && kept.exists());
+    assert_eq!(f.stats().succeeded, 2);
+    // `follow` removes through the link, as upstream does.
+    let mut f = Fixture::new(true, false);
+    let scheduler = Arc::get_mut(&mut f.scheduler).expect("exclusive fixture");
+    scheduler.request.local_root = root.clone();
+    f.scheduler
+        .delete_local_file(&root.join("alias/f"))
+        .expect("delete");
+    f.scheduler.drain();
+    assert!(!kept.exists());
+}

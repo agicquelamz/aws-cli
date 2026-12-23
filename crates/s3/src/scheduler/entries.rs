@@ -588,13 +588,20 @@ impl Scheduler {
         })
     }
     /// Removes the file at `local_path` only a sync download's destination
-    /// holds, under `--delete`, or reports it under a dry run.
+    /// holds, under `--delete`, or reports it under a dry run. A path the
+    /// link policy keeps, one that goes through a link to a folder below
+    /// the root, is counted as skipped and left alone
+    /// ([`transfer::LinkPolicy::keeps_deleted_through_link`]).
     ///
     /// # Errors
     ///
     /// [`Error::Output`] when the result sink cannot take a result.
     pub fn delete_local_file(&self, local_path: &Path) -> Result<(), Error> {
         if self.stopped() {
+            return Ok(());
+        }
+        if self.request.links.keeps_deleted_through_link(local_path) {
+            lock(&self.state).stats.skipped += 1;
             return Ok(());
         }
         let line = self.local_delete_line(local_path);

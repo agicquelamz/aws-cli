@@ -186,6 +186,25 @@ impl LinkPolicy {
         }
         self.download_skips_link(destination)
     }
+    /// Whether a sync download's `--delete` keeps `path`, a file only its
+    /// destination listing names, because removing it would go through a
+    /// link to a folder below the root.
+    ///
+    /// Under [`LinkPolicy::Decide`] the listing follows a link that stays
+    /// inside the root, so `dir/alias -> dir/real` lists `real/f` twice; S3
+    /// pairs one spelling, and removing the other, `alias/f`, would remove
+    /// the file S3 still has. Upstream removes through such a link, and
+    /// `follow` still does; `skip` lists no link to go through. A link
+    /// named as `path` itself is removed, which leaves its target alone.
+    pub fn keeps_deleted_through_link(&self, path: &Path) -> bool {
+        let Self::Decide { root, .. } = self else {
+            return false;
+        };
+        lies_below(root, path)
+            && parents_below(root, path)
+                .iter()
+                .any(|parent| is_link(parent))
+    }
     /// Whether a download leaves out the link at `path`, a step on its way:
     /// s3handler's `_is_unfollowable_link`, whose link test counts
     /// junctions.
