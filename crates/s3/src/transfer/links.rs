@@ -13,9 +13,10 @@ use std::path::{Path, PathBuf};
 ///
 /// A link named as the operand itself is judged against itself as the
 /// root, so it resolves inside it and every mode but `skip` follows it.
-/// The exceptions are a link to a folder under `follow-files`, and a
-/// broken link under `within-root` (left out) or `error` (refused); see
-/// [`localfs::SYMLINKS_ENV_VAR`] and [`LinkPolicy::drops_operand`].
+/// The exception is a link to a folder under `follow-files`. A broken
+/// operand never reaches the policy: the command reports it as a path that
+/// does not exist. See [`localfs::SYMLINKS_ENV_VAR`] and
+/// [`LinkPolicy::drops_operand`].
 ///
 /// A walk's link test is upstream's `os.path.islink`, symbolic links only,
 /// unless `AWS_CLI_FILE_SYMLINKS` opted in to a mode: then a junction is a
@@ -157,8 +158,10 @@ impl LinkPolicy {
     /// Whether a single upload drops its source, the operand.
     ///
     /// Judged from the operand itself, a link to a file resolves inside its
-    /// own root: only `follow-files` (for a link to a folder) and a broken
-    /// link leave it out.
+    /// own root: only `skip` and `follow-files` (for a link to a folder)
+    /// leave it out. The command reports a broken operand as missing before
+    /// it asks, so a broken link here comes only from a caller that does
+    /// not check first.
     ///
     /// # Errors
     /// `error` mode met a broken link.

@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 /// against itself as the root, so it resolves inside it: `follow`,
 /// `within-root` and `error` follow it, and `follow-files` follows it
 /// unless it leads to a folder. Only `skip` (or `--no-follow-symlinks`)
-/// leaves it out. A broken one is the exception: `within-root` leaves it
-/// out and `error` fails on it.
+/// leaves it out. A broken one never reaches the mode: the command reports
+/// it as a path that does not exist.
 pub const SYMLINKS_ENV_VAR: &str = "AWS_CLI_FILE_SYMLINKS";
 
 /// What a folder walk does when it meets a symbolic link.
