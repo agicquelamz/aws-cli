@@ -1,6 +1,5 @@
 use super::*;
 use crate::testing::{Scratch, TestResult};
-use crate::{Field, LinkAtWriteTarget};
 
 fn with(overrides: Overrides) -> Result<LocalFs, PolicyViolation> {
     LocalFs::default().with_policy(overrides)
@@ -250,68 +249,6 @@ fn has_link_in_path_stops_at_the_given_folder() -> TestResult {
         fs.has_link_in_path(&link.join("a"), Some(&link.join("a"))),
         None
     );
-    Ok(())
-}
-
-#[test]
-fn command_args_map_onto_the_policy() -> TestResult {
-    let fs = LocalFs::default();
-    let none = fs.with_command_args(SymlinkArgs::default(), true)?;
-    assert_eq!(none, fs);
-    let no_follow = fs.with_command_args(
-        SymlinkArgs {
-            follow: Some(false),
-            mode: None,
-        },
-        false,
-    )?;
-    assert_eq!(no_follow.policy().symlinks(), SymlinkMode::Skip);
-    assert_eq!(no_follow.policy().skip_reporting(), SkipReporting::Silent);
-    let reported = fs.with_command_args(
-        SymlinkArgs {
-            follow: Some(false),
-            mode: None,
-        },
-        true,
-    )?;
-    assert_eq!(reported.policy().skip_reporting(), SkipReporting::Warn);
-    let both = SymlinkArgs {
-        follow: Some(false),
-        mode: Some(SymlinkMode::WithinRoot),
-    };
-    assert_eq!(
-        fs.with_command_args(both, true)?.policy().symlinks(),
-        SymlinkMode::WithinRoot
-    );
-    let env = mode(SymlinkMode::Skip)?;
-    let follow = env.with_command_args(
-        SymlinkArgs {
-            follow: Some(true),
-            mode: None,
-        },
-        true,
-    )?;
-    assert_eq!(follow.policy().symlinks(), SymlinkMode::Follow);
-    assert_eq!(env.with_command_args(SymlinkArgs::default(), false)?, env);
-    Ok(())
-}
-
-#[test]
-fn a_locked_mode_refuses_a_looser_command_option() -> TestResult {
-    let fs = with(Overrides {
-        symlinks: Some(SymlinkMode::Skip),
-        link_at_write_target: Some(LinkAtWriteTarget::Refuse),
-        lock: vec![Field::Symlinks],
-        ..Overrides::default()
-    })?;
-    let looser = fs.with_command_args(
-        SymlinkArgs {
-            follow: Some(true),
-            mode: None,
-        },
-        true,
-    );
-    assert!(looser.is_err());
     Ok(())
 }
 

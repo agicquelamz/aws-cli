@@ -36,7 +36,7 @@ mod write;
 mod testing;
 
 pub use error::{PolicyViolation, ViolationKind, violation};
-pub use fs::{LinkQuery, LinkTest, LocalFs, SymlinkArgs};
+pub use fs::{LinkQuery, LinkTest, LocalFs};
 pub use global::{install, invocation};
 pub use lock::{FileLock, LockOptions};
 pub use native::NativeUse;

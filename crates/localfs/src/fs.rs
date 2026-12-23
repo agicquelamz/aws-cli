@@ -29,16 +29,6 @@ pub enum LinkTest {
     Redirect,
 }
 
-/// The shared symlink options a command parsed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SymlinkArgs {
-    /// `--follow-symlinks` (`Some(true)`), `--no-follow-symlinks`
-    /// (`Some(false)`), or neither (`None`).
-    pub follow: Option<bool>,
-    /// `--symlinks MODE`, where the command has it.
-    pub mode: Option<SymlinkMode>,
-}
-
 impl LocalFs {
     /// The default policy, as a constant.
     pub const DEFAULT: Self = Self {
@@ -65,39 +55,6 @@ impl LocalFs {
     /// An override would loosen a locked field.
     pub fn with_policy(&self, overrides: Overrides) -> Result<Self, PolicyViolation> {
         self.policy.narrow(overrides).map(Self::new)
-    }
-    /// Applies a command's shared symlink options.
-    ///
-    /// `--symlinks MODE` wins; `--no-follow-symlinks` means `skip`;
-    /// `--follow-symlinks` means `follow`; neither keeps the policy. This
-    /// replaces a mode that is not locked, so a flag can loosen it; the s3
-    /// commands do not call it, since there the environment's mode is a
-    /// ceiling ([`crate::SYMLINKS_ENV_VAR`]). With
-    /// `report_explicit`, a mode other than `follow` switches silent skip
-    /// reporting to warn.
-    ///
-    /// # Errors
-    /// The option would loosen a locked symlink mode.
-    pub fn with_command_args(
-        &self,
-        args: SymlinkArgs,
-        report_explicit: bool,
-    ) -> Result<Self, PolicyViolation> {
-        let symlinks = args.mode.or(match args.follow {
-            Some(false) => Some(SymlinkMode::Skip),
-            Some(true) => Some(SymlinkMode::Follow),
-            None => None,
-        });
-        let effective = symlinks.unwrap_or(SymlinkMode::Follow);
-        let skip_reporting = (report_explicit
-            && effective != SymlinkMode::Follow
-            && self.policy.skip_reporting() == SkipReporting::Silent)
-            .then_some(SkipReporting::Warn);
-        self.with_policy(Overrides {
-            symlinks,
-            skip_reporting,
-            ..Overrides::default()
-        })
     }
     /// Writes `report` to `stream` unless skip reporting is silent.
     ///
