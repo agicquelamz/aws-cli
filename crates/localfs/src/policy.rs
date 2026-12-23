@@ -1,6 +1,6 @@
 //! The file-system policy for one CLI invocation.
 use crate::error::PolicyViolation;
-use crate::path::{absolute, is_within, realpath};
+use crate::path::{absolute, resolves_within};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -433,7 +433,7 @@ impl FileSystemPolicy {
         match (&self.root, new) {
             (None, _) => true,
             (Some(_), None) => false,
-            (Some(current), Some(new)) => is_within(&realpath(new), &realpath(current)),
+            (Some(current), Some(new)) => resolves_within(new, [current.as_path()]),
         }
     }
 
@@ -443,16 +443,11 @@ impl FileSystemPolicy {
         if self.allowed_roots.is_empty() {
             return true;
         }
-        let current: Vec<PathBuf> = self
-            .allowed_roots
-            .iter()
-            .map(|root| realpath(root))
-            .collect();
+        let current = self.allowed_roots.iter().map(PathBuf::as_path);
         !new.is_empty()
-            && new.iter().all(|root| {
-                let root = realpath(root);
-                current.iter().any(|current| is_within(&root, current))
-            })
+            && new
+                .iter()
+                .all(|root| resolves_within(root, current.clone()))
     }
 }
 

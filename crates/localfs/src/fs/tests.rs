@@ -184,6 +184,35 @@ fn within_root_and_error_judge_links_by_where_they_resolve() -> TestResult {
 }
 
 #[test]
+fn a_chain_too_long_to_resolve_is_outside_the_root() -> TestResult {
+    let scratch = Scratch::new()?;
+    let root = scratch.dir("root")?;
+    let mut target = scratch.file("outside.txt", "x")?;
+    for hop in (0..45).rev() {
+        target = scratch.link(&format!("root/link{hop}"), &target)?;
+    }
+    let within = mode(SymlinkMode::WithinRoot)?;
+    let decision = within.link_decision(&target, &root, LinkQuery::default());
+    assert_eq!(kind(decision)?, Some(SkipKind::BrokenLink));
+    let error = mode(SymlinkMode::Error)?;
+    assert!(
+        error
+            .link_decision(&target, &root, LinkQuery::default())
+            .is_err()
+    );
+    let contained = with(Overrides {
+        root: Some(Some(root.clone())),
+        ..Overrides::default()
+    })?;
+    let refused = contained
+        .check_contained(&target)
+        .err()
+        .ok_or("contained")?;
+    assert_eq!(refused.kind(), ViolationKind::OutsideRoot);
+    Ok(())
+}
+
+#[test]
 fn a_link_to_the_listed_folder_or_a_parent_is_a_loop_in_every_mode() -> TestResult {
     let scratch = Scratch::new()?;
     let root = scratch.dir("root")?;

@@ -158,8 +158,7 @@ impl LocalFs {
         if roots.is_empty() {
             return Ok(());
         }
-        let real = realpath(path);
-        if roots.iter().any(|root| is_within(&real, &realpath(root))) || self.is_internal(path) {
+        if path::resolves_within(path, roots) || self.is_internal(path) {
             return Ok(());
         }
         Err(PolicyViolation::new(
@@ -178,8 +177,7 @@ impl LocalFs {
         if roots.is_empty() {
             return false;
         }
-        let real = realpath(path);
-        roots.iter().any(|root| is_within(&real, &realpath(root)))
+        path::resolves_within(path, roots.iter().map(PathBuf::as_path))
     }
     /// Refuses a change to `path` under a read-only policy or inside an
     /// internal root; `verb` names the change in the message.
@@ -322,9 +320,10 @@ fn rooted_decision(
     root: &Path,
     mode: SymlinkMode,
 ) -> Result<Option<(String, SkipKind)>, PolicyViolation> {
+    // A chain of links too long to resolve leads nowhere known: outside.
     let target = realpath(path);
     let broken = !path.try_exists().unwrap_or(false);
-    let inside = is_within(&target, &realpath(root));
+    let inside = path::resolves_within(path, [root]);
     if mode == SymlinkMode::Error {
         if broken || !inside {
             return Err(PolicyViolation::refused(format!(

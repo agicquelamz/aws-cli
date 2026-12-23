@@ -112,3 +112,24 @@ fn realpath_stops_at_a_link_loop() -> std::io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn resolve_reports_a_chain_longer_than_the_hop_limit() -> std::io::Result<()> {
+    let scratch = crate::testing::Scratch::new()?;
+    scratch.dir("root")?;
+    let mut target = scratch.file("outside.txt", "x")?;
+    for hop in (0..45).rev() {
+        target = scratch.link(&format!("root/link{hop}"), &target)?;
+    }
+    assert_eq!(resolve(&target), None);
+    assert_eq!(resolve(&target.join("tail")), None);
+    assert!(!resolves_within(&target, [scratch.path("root").as_path()]));
+    assert!(!resolves_within(&target, [scratch.root()]));
+    // A chain within the limit resolves to where it leads.
+    let short = scratch.path("root/link40");
+    assert_eq!(
+        resolve(&short),
+        Some(realpath(&scratch.path("outside.txt")))
+    );
+    Ok(())
+}

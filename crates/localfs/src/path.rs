@@ -120,6 +120,18 @@ fn pop_parent(parts: &mut Vec<Component<'_>>) {
 
 /// Whether `path` is `root` or lies below it, compared lexically after
 /// case folding where the platform folds case.
+/// Whether `path` resolves inside one of `roots`, by real path. A path or
+/// root [`resolve`] cannot resolve matches nothing.
+pub fn resolves_within<'a>(path: &Path, roots: impl IntoIterator<Item = &'a Path>) -> bool {
+    let Some(real) = resolve(path) else {
+        return false;
+    };
+    roots
+        .into_iter()
+        .filter_map(resolve)
+        .any(|root| is_within(&real, &root))
+}
+
 pub fn is_within(path: &Path, root: &Path) -> bool {
     let path = fold_case(path.as_os_str());
     let root = fold_case(root.as_os_str());
@@ -147,26 +159,50 @@ const MAX_LINK_HOPS: usize = 40;
 /// component at a time and each link's target is read and resolved in
 /// turn, so `root/x -> /outside/new` resolves to `/outside/new` even though
 /// nothing is there yet. A `..` drops the component before it once that
-/// component is resolved. What does not exist is kept as spelled. A loop
-/// (more than [`MAX_LINK_HOPS`] links) stops the resolution where it is, and
-/// the rest is appended as spelled.
+/// component is resolved. What does not exist is kept as spelled. A loop, or
+/// a chain longer than 40 links (`MAXSYMLINKS`), stops the resolution where
+/// it is, and the rest is appended as spelled: that path is no real path,
+/// so a containment check must use [`resolve`], which reports it.
 pub fn realpath(path: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        match std::env::current_dir() {
-            Ok(cwd) => cwd.join(path),
-            Err(_) => return normalize(path),
-        }
+    let joined = match joined(path) {
+        Ok(joined) => joined,
+        Err(spelled) => return spelled,
     };
-    if let Ok(real) = std::fs::canonicalize(&joined) {
-        return real;
+    std::fs::canonicalize(&joined)
+        .or_else(|_| resolve_links(&joined).map(|resolved| canonical_prefix(&resolved)))
+        .unwrap_or_else(|stopped| stopped)
+}
+
+/// [`realpath`], or `None` when the links along `path` run past 40 hops
+/// (a loop, or a chain too long to follow). A
+/// containment check treats `None` as outside every root: where the path
+/// leads is unknown.
+pub fn resolve(path: &Path) -> Option<PathBuf> {
+    let joined = joined(path).ok()?;
+    std::fs::canonicalize(&joined).ok().or_else(|| {
+        resolve_links(&joined)
+            .ok()
+            .map(|path| canonical_prefix(&path))
+    })
+}
+
+/// `path` joined to the working folder, or `path` normalized as spelled
+/// when there is none.
+fn joined(path: &Path) -> Result<PathBuf, PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
     }
-    canonical_prefix(&resolve_links(&joined))
+    std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .map_err(|_| normalize(path))
 }
 
 /// `joined`, absolute, with every link along it resolved by reading it.
-fn resolve_links(joined: &Path) -> PathBuf {
+///
+/// # Errors
+/// The links ran past [`MAX_LINK_HOPS`]: the path resolved so far, with the
+/// rest appended as spelled.
+fn resolve_links(joined: &Path) -> Result<PathBuf, PathBuf> {
     let mut resolved = PathBuf::new();
     let mut pending: Vec<OsString> = Vec::new();
     push_front(&mut pending, joined, &mut resolved);
@@ -185,12 +221,12 @@ fn resolve_links(joined: &Path) -> PathBuf {
             Some(_) => {
                 resolved = candidate;
                 resolved.extend(pending.drain(..).rev());
-                return normalize(&resolved);
+                return Err(normalize(&resolved));
             }
             None => resolved = candidate,
         }
     }
-    resolved
+    Ok(resolved)
 }
 
 /// Queues `path`'s components ahead of those still pending (`pending` is a

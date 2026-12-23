@@ -42,6 +42,7 @@ pub use lock::{FileLock, LockOptions};
 pub use native::NativeUse;
 pub use path::{
     LocalPath, ResolveOptions, absolute, expand_user, expand_vars, is_within, normalize, realpath,
+    resolve, resolves_within,
 };
 pub use policy::{
     Field, FileSystemPolicy, LinkAtWriteTarget, Overrides, PathKind, SYMLINKS_ENV_VAR,
