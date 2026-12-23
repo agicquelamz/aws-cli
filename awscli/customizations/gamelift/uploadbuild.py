@@ -163,7 +163,9 @@ def zip_directory(zipfile_name, source_root, fs=None, report=None):
 
     def entries():
         for entry in _walk_build_root(fs, source_root, report):
-            yield entry.path, entry.relative_path
+            # The entry, not its path: in the strict modes build_zip
+            # checks the file it opens against the walk's listing.
+            yield entry, entry.relative_path
 
     with fs.build_zip(
         None,

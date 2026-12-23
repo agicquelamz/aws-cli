@@ -53,7 +53,19 @@ LOG = logging.getLogger(__name__)
 _IS_WINDOWS = sys.platform == 'win32'
 _O_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
 _O_BINARY = getattr(os, 'O_BINARY', 0)
+_O_DIRECTORY = getattr(os, 'O_DIRECTORY', 0)
+_O_CLOEXEC = getattr(os, 'O_CLOEXEC', 0)
 _SEP_IS_SLASH = os.sep == '/'
+# Walks in the strict modes list each folder through a descriptor and
+# check what they open against the listing (see Traversal). That needs
+# O_NOFOLLOW, O_DIRECTORY and os.scandir(fd): POSIX, not Windows.
+_FD_WALK = bool(_O_NOFOLLOW and _O_DIRECTORY and os.scandir in os.supports_fd)
+# The modes that refuse links (all or those that leave the root). Walks
+# in these modes resist a concurrent writer swapping a folder or file
+# for a link; follow and follow-files keep the plain fast path.
+_STRICT_MODES = frozenset(
+    {SymlinkMode.SKIP, SymlinkMode.WITHIN_ROOT, SymlinkMode.ERROR}
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -113,11 +125,26 @@ class Entry:
     skip_reason: Optional[str] = None
     skip_kind: Optional[str] = None
 
+    def __fspath__(self):
+        return self.path
+
     def lstat(self):
         return os.lstat(self.path)
 
     def stat(self):
         return os.stat(self.path)
+
+
+@dataclasses.dataclass(frozen=True)
+class _CheckedEntry(Entry):
+    # An Entry from a strict-mode walk on POSIX. ``ident`` is the
+    # (st_dev, st_ino) the listing saw for a file that is not a link;
+    # ``walk_root`` is the walk's root, against which a kept link is
+    # checked again once it is open. LocalFS.open_read checks the open
+    # handle against them, so a file or folder swapped for a link after
+    # the listing is refused rather than read.
+    ident: Optional[tuple] = dataclasses.field(default=None, compare=False)
+    walk_root: Optional[str] = dataclasses.field(default=None, compare=False)
 
 
 class SkipKind:
@@ -478,15 +505,35 @@ class LocalFS:
         supports it. Special files are refused unless
         ``allow_special_files`` is set.
 
+        ``path`` may be an :class:`Entry` from a walk. In the strict
+        modes (``skip``, ``within-root``, ``error``) on POSIX, the open
+        handle is then checked against what the walk's listing saw, and
+        a ``root=`` open is checked against ``root`` after it is open, so
+        a file, folder or link swapped by a concurrent writer is refused
+        rather than read. On Windows these checks are best-effort: there
+        is no ``O_NOFOLLOW``, and links are checked before the open.
+
         Errors behave like the builtin ``open()``: ``OSError.filename``
         is the path as given, and a folder raises ``IsADirectoryError``
         at open time. ``encoding=None`` in text mode means ``open()``'s
         default encoding.
 
         Raises:
-            PolicyViolation: the file is a refused link or special file.
+            PolicyViolation: the file is a refused link or special file,
+                or changed after the walk listed it.
         """
-        if isinstance(path, LocalPath):
+        expect = verify_root = None
+        if isinstance(path, _CheckedEntry):
+            p = path.path
+            self.check_contained(p)
+            expect = path.ident
+            if expect is not None:
+                follow = False
+            else:
+                verify_root = path.walk_root
+                root = None
+                follow = True
+        elif isinstance(path, LocalPath):
             p = path.path
         else:
             # What resolve(kind=INPUT_FILE) checks for a plain path,
@@ -498,9 +545,22 @@ class LocalFS:
                 follow = self.link_decision(p, root) is None
             else:
                 follow = self.policy.follows_links
+        if (
+            root is not None
+            and _FD_WALK
+            and self.policy.symlinks in _STRICT_MODES
+        ):
+            verify_root = root
         try:
             return self._open_read(
-                p, binary, encoding, errors, newline, follow
+                p,
+                binary,
+                encoding,
+                errors,
+                newline,
+                follow,
+                expect=expect,
+                verify_root=verify_root,
             )
         except OSError as e:
             # As _errors_name: name the path as given, like open().
@@ -508,7 +568,17 @@ class LocalFS:
                 e.filename = p
             raise
 
-    def _open_read(self, path, binary, encoding, errors, newline, follow):
+    def _open_read(
+        self,
+        path,
+        binary,
+        encoding,
+        errors,
+        newline,
+        follow,
+        expect=None,
+        verify_root=None,
+    ):
         flags = os.O_RDONLY | _O_BINARY
         if not follow:
             if os.path.islink(path):
@@ -526,7 +596,14 @@ class LocalFS:
                 raise PolicyViolation(f'{path} is a symbolic link.')
             raise
         try:
-            st_mode = os.fstat(fd).st_mode
+            st = os.fstat(fd)
+            st_mode = st.st_mode
+            if expect is not None and (st.st_dev, st.st_ino) != expect:
+                raise PolicyViolation(
+                    f'{path} changed after the folder was listed.'
+                )
+            if verify_root is not None:
+                _check_open_within(path, st, verify_root)
             if stat.S_ISDIR(st_mode):
                 raise IsADirectoryError(
                     errno.EISDIR, os.strerror(errno.EISDIR), path
@@ -1071,7 +1148,9 @@ class LocalFS:
 
         ``entries`` replaces the walk with an iterable of
         ``(path, arcname)`` pairs, for commands with their own file
-        selection. ``dest`` writes the archive to that path (and keeps
+        selection; ``path`` may be an :class:`Entry` from
+        :meth:`walk`, so a strict-mode walk's files are read with the
+        checks of :meth:`open_read`. ``dest`` writes the archive to that path (and keeps
         it) instead of a temp file. The temp archive is removed on exit,
         including on failure.
         """
@@ -1114,12 +1193,14 @@ class LocalFS:
     def _zip_entries(self, root_path, report, walk_kwargs):
         if os.path.isdir(root_path):
             for entry in self.walk(root_path, report=report, **walk_kwargs):
-                yield entry.path, entry.relative_path
+                yield entry, entry.relative_path
         else:
             yield root_path, os.path.basename(root_path)
 
-    def _zip_write(self, zf, path, arcname, layout, single_file):
-        if layout == 'legacy' and not single_file:
+    def _zip_write(self, zf, item, arcname, layout, single_file):
+        path = _fspath(item)
+        checked = isinstance(item, _CheckedEntry)
+        if layout == 'legacy' and not single_file and not checked:
             zf.write(path, arcname)
             return
         info = zipfile.ZipInfo.from_file(path, arcname)
@@ -1127,12 +1208,14 @@ class LocalFS:
             info.date_time = (1980, 1, 1, 0, 0, 0)
             executable = info.external_attr >> 16 & 0o111
             info.external_attr = (0o100755 if executable else 0o100644) << 16
-        else:
+        elif single_file:
             # The old code copied the file with shutil.copy, which does
             # not keep the modification time.
             info.date_time = time.localtime(time.time())[:6]
+        # Otherwise legacy: what zf.write(path, arcname) writes, with
+        # the read going through open_read's checks.
         info.compress_type = zf.compression
-        with self.open_read(path) as src, zf.open(info, 'w') as dst:
+        with self.open_read(item) as src, zf.open(info, 'w') as dst:
             shutil.copyfileobj(src, dst, 1024 * 8)
 
     def extract_zip(
@@ -1406,6 +1489,18 @@ class Traversal:
     list), filtering and per-entry hooks; it cannot reach a link the
     policy refused, because refused entries are not returned unless
     asked for, and then carry ``skip_reason``.
+
+    In the strict modes (``skip``, ``within-root``, ``error``) on POSIX,
+    the walk resists a concurrent writer that swaps a listed folder or
+    file for a link: each folder is opened with ``O_NOFOLLOW`` (or, for
+    an in-root link the mode keeps, followed and checked against the
+    root), its ``fstat`` is compared with what the parent's listing saw,
+    and it is listed through that descriptor. Entries carry what the
+    listing saw, and :meth:`LocalFS.open_read` checks the open file
+    against it. A folder that changed is reported and left out (``error``
+    mode raises). On Windows, which has no ``dir_fd``, these modes are
+    best-effort: links are judged from the listing, then opened by path.
+    ``follow`` and ``follow-files`` always use the plain path-based walk.
     """
 
     def __init__(
@@ -1429,6 +1524,11 @@ class Traversal:
         self.detect_loops = detect_loops
         self._onerror = onerror
         self._rel = {root: ''}
+        self._strict = _FD_WALK and mode in _STRICT_MODES
+        # Strict walks: (st_dev, st_ino) of each listed folder that is
+        # not a link, and the in-root folder links the mode kept.
+        self._dir_ident = {}
+        self._followed = set()
         self._visited = set()
         if detect_loops == 'visited':
             self._visited.add(os.path.normcase(_realpath(root)))
@@ -1465,6 +1565,26 @@ class Traversal:
             rel_dir = os.path.relpath(dirpath, self.root).replace(os.sep, '/')
             if rel_dir == '.':
                 rel_dir = ''
+        if self._strict:
+            fd = self._open_dir(dirpath)
+            if fd is None:
+                return []
+            try:
+                with os.scandir(fd) as it:
+                    listing = list(it)
+                # DirEntry methods use the descriptor, so the entries
+                # are judged before it is closed.
+                return self._children(
+                    dirpath,
+                    rel_dir,
+                    listing,
+                    include_skipped,
+                    exclude,
+                    include,
+                    prune_dir,
+                )
+            finally:
+                os.close(fd)
         try:
             with os.scandir(dirpath) as it:
                 listing = list(it)
@@ -1472,6 +1592,70 @@ class Traversal:
             if self._onerror is not None:
                 self._onerror(e)
             return []
+        return self._children(
+            dirpath,
+            rel_dir,
+            listing,
+            include_skipped,
+            exclude,
+            include,
+            prune_dir,
+        )
+
+    def _open_dir(self, dirpath):
+        # Strict walks: open the folder, check it is the one the parent's
+        # listing saw, and return the descriptor to list it through.
+        # Returns None if it can't be listed or has changed.
+        followed = dirpath == self.root or dirpath in self._followed
+        flags = os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC
+        if not followed:
+            flags |= _O_NOFOLLOW
+        try:
+            fd = os.open(dirpath, flags)
+        except OSError as e:
+            if not followed and e.errno in (errno.ELOOP, errno.ENOTDIR):
+                self._changed(dirpath)
+            elif self._onerror is not None:
+                self._onerror(e)
+            return None
+        try:
+            st = os.fstat(fd)
+            expected = self._dir_ident.get(dirpath)
+            changed = expected is not None and expected != (
+                st.st_dev,
+                st.st_ino,
+            )
+            if not changed and dirpath in self._followed:
+                try:
+                    _check_open_within(dirpath, st, self.root)
+                except PolicyViolation:
+                    changed = True
+        except BaseException:
+            os.close(fd)
+            raise
+        if changed:
+            os.close(fd)
+            self._changed(dirpath)
+            return None
+        return fd
+
+    def _changed(self, path):
+        reason = 'changed to a link after the folder was listed'
+        if self.mode is SymlinkMode.ERROR:
+            raise PolicyViolation(f'{path} {reason}.')
+        self._skip(path, reason, SkipKind.LINK)
+
+    def _children(
+        self,
+        dirpath,
+        rel_dir,
+        listing,
+        include_skipped,
+        exclude,
+        include,
+        prune_dir,
+    ):
+        strict = self._strict
         fs = self.fs
         follow_all = self.mode is SymlinkMode.FOLLOW
         # Junctions count as links only when the policy says so; v2 (and
@@ -1520,8 +1704,7 @@ class Traversal:
                 reason is None
                 and not is_dir
                 and not fs.policy.allow_special_files
-                and os.path.exists(full)
-                and not stat.S_ISREG(os.stat(full).st_mode)
+                and not _is_regular(de, full, strict)
             ):
                 reason, kind = 'not a regular file', SkipKind.SPECIAL_FILE
             if reason is not None:
@@ -1536,13 +1719,18 @@ class Traversal:
                 reason, kind = 'symbolic link to a folder', SkipKind.LINK
             if is_dir:
                 self._rel[full] = rel
-            result.append(
-                Entry(
-                    # rel is the lexical path from the root, which is
-                    # what os.path.relpath(full, root) returns here.
-                    relative_path=rel
-                    if _SEP_IS_SLASH
-                    else rel.replace('/', os.sep),
+            # rel is the lexical path from the root, which is what
+            # os.path.relpath(full, root) returns here.
+            relative_path = rel if _SEP_IS_SLASH else rel.replace('/', os.sep)
+            if strict:
+                entry = self._checked_entry(
+                    de, full, relative_path, is_link, is_dir, reason, kind
+                )
+                if entry is None:
+                    continue
+            else:
+                entry = Entry(
+                    relative_path=relative_path,
                     path=full,
                     is_link=is_link,
                     is_dir=is_dir,
@@ -1550,8 +1738,38 @@ class Traversal:
                     skip_reason=reason,
                     skip_kind=kind,
                 )
-            )
+            result.append(entry)
         return result
+
+    def _checked_entry(
+        self, de, full, relative_path, is_link, is_dir, reason, kind
+    ):
+        ident = None
+        if not is_link:
+            try:
+                st = de.stat(follow_symlinks=False)
+            except OSError:
+                return None
+            if stat.S_ISLNK(st.st_mode):
+                # Swapped for a link since the listing was read.
+                self._changed(full)
+                return None
+            ident = (st.st_dev, st.st_ino)
+            if is_dir:
+                self._dir_ident[full] = ident
+        elif is_dir and reason is None:
+            self._followed.add(full)
+        return _CheckedEntry(
+            relative_path=relative_path,
+            path=full,
+            is_link=is_link,
+            is_dir=is_dir,
+            name=de.name,
+            skip_reason=reason,
+            skip_kind=kind,
+            ident=ident,
+            walk_root=self.root,
+        )
 
     def enter(self, entry):
         """Return whether the walk may descend into ``entry``.
@@ -1569,6 +1787,35 @@ class Traversal:
                 return False
             self._visited.add(real)
         return True
+
+
+def _is_regular(de, full, strict):
+    # Whether a listed entry (following links) is a regular file; a
+    # missing target counts as regular, as before (the open reports it).
+    if strict:
+        try:
+            return stat.S_ISREG(de.stat().st_mode)
+        except OSError:
+            return True
+    return not os.path.exists(full) or stat.S_ISREG(os.stat(full).st_mode)
+
+
+def _check_open_within(path, st, root):
+    # ``st`` is the fstat of what opening ``path`` (following links)
+    # gave. Refuse it unless the path's real location is inside
+    # ``root`` and is that same file: checked after the open, so a link
+    # swapped between the check and the open is caught.
+    real = _realpath(path)
+    if not _is_within(real, _realpath(root)):
+        raise PolicyViolation(
+            f'{path} is a symbolic link to {real}, which is outside {root}.'
+        )
+    try:
+        rst = os.stat(real)
+    except OSError:
+        rst = None
+    if rst is None or (rst.st_dev, rst.st_ino) != (st.st_dev, st.st_ino):
+        raise PolicyViolation(f'{path} changed while it was being opened.')
 
 
 def _copy_limited(src, dst, budget, chunk=1024 * 64):

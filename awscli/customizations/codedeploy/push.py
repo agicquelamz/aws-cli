@@ -196,7 +196,9 @@ class Push(BasicCommand):
                 arcname = filename[len(source_path) + 1 :]
                 if filename == appspec_path:
                     contains_appspec.append(filename)
-                yield filename, arcname
+                # The entry, not its path: in the strict modes build_zip
+                # checks the file it opens against the walk's listing.
+                yield entry, arcname
 
         # The bundle used to be an anonymous TemporaryFile. build_zip needs
         # a path, so the archive goes in a private (0700) temp folder.
