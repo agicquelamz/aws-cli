@@ -87,6 +87,9 @@ struct Walk<'a, L> {
     list: L,
     /// Whether the walk stopped on a link the symlink mode refuses.
     refused: std::cell::Cell<bool>,
+    /// The real paths of the folders entered, under a mode that follows
+    /// only some links ([`transfer::LinkPolicy::leaves_out_entered_folders`]).
+    entered: std::cell::RefCell<std::collections::HashSet<PathBuf>>,
 }
 impl<'a> Walk<'a, fn(&Path) -> io::Result<ReadDir>> {
     fn new(
@@ -100,6 +103,7 @@ impl<'a> Walk<'a, fn(&Path) -> io::Result<ReadDir>> {
             state,
             list: |path: &Path| localfs::invocation().read_dir(path),
             refused: std::cell::Cell::new(false),
+            entered: std::cell::RefCell::default(),
         }
     }
 }
@@ -241,7 +245,7 @@ impl<L: Fn(&Path) -> io::Result<ReadDir>> Walk<'_, L> {
         local_path: &Path,
     ) -> Result<Option<Frame>, String> {
         let path = transfer::build_recursive_source_path(&self.request.local_root, &relative);
-        if self.drops(&path)? {
+        if self.drops(&path)? || self.links_to_entered(&path) {
             return Ok(None);
         }
         let skip = match (self.list)(&path) {
@@ -315,6 +319,34 @@ impl<L: Fn(&Path) -> io::Result<ReadDir>> Walk<'_, L> {
                 .cancel_for_exception(message.clone().into_bytes(), self.state);
             message
         })
+    }
+
+    /// Whether the folder at `path` is a link to one the walk has entered,
+    /// which it leaves out as a loop; otherwise the folder is recorded as
+    /// entered. Only the modes that follow some links and not others
+    /// check: `follow` enters every link as upstream does, and `skip`
+    /// enters none.
+    ///
+    /// A mutual cycle (`a/to_b -> b`, `b/to_a -> a`) is cut at its second
+    /// link. A folder that is no link is always entered, even when a link
+    /// already led into it, so no file is left out; which spelling of a
+    /// folder two links lead to is listed depends on the walk's order.
+    fn links_to_entered(&self, path: &Path) -> bool {
+        if !self.request.links.leaves_out_entered_folders() {
+            return false;
+        }
+        let mut entered = self.entered.borrow_mut();
+        if entered.is_empty() {
+            entered.insert(localfs::realpath(&self.request.local_root));
+        }
+        let real = localfs::realpath(path);
+        if entered.contains(&real)
+            && localfs::invocation().is_link(path, localfs::LinkTest::Symlink)
+        {
+            return true;
+        }
+        entered.insert(real);
+        false
     }
 
     fn skip(&self, path: &Path, skip: SourceSkip) -> Result<(), String> {

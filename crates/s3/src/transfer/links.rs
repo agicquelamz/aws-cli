@@ -91,6 +91,12 @@ impl LinkPolicy {
             }
         }
     }
+    /// Whether a walk leaves out a link to a folder it has already entered:
+    /// only under [`LinkPolicy::Decide`], whose modes are meant to be safer
+    /// than `follow`, which upstream lets loop until the OS refuses.
+    pub fn leaves_out_entered_folders(&self) -> bool {
+        matches!(self, Self::Decide { .. })
+    }
     /// Whether a walk drops the entry it listed at `path`.
     ///
     /// # Errors

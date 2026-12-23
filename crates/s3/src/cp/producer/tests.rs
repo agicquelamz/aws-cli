@@ -328,6 +328,7 @@ fn walk_in_order(
         state: &state,
         list,
         refused: std::cell::Cell::new(false),
+        entered: std::cell::RefCell::default(),
     };
     let outcome = walk.run(source);
     scheduler.drain();
@@ -1892,4 +1893,34 @@ fn an_error_walk_fails_the_command_on_a_link_that_escapes() {
     assert!(error.contains("which is outside"), "{error}");
     assert!(keys.is_empty(), "{keys:?}");
     assert_eq!(printed, [format!("fatal error: {error}\n")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_within_root_walk_cuts_a_cycle_of_links_between_folders() {
+    let directory = Directory::new();
+    let tree = directory.0.join("tree");
+    fs::create_dir_all(tree.join("a")).expect("a");
+    fs::create_dir_all(tree.join("b")).expect("b");
+    fs::write(tree.join("a/f"), b"a").expect("a/f");
+    fs::write(tree.join("b/g"), b"b").expect("b/g");
+    std::os::unix::fs::symlink("../b", tree.join("a/to_b")).expect("a/to_b");
+    std::os::unix::fs::symlink("../a", tree.join("b/to_a")).expect("b/to_a");
+    for mode in [
+        localfs::SymlinkMode::WithinRoot,
+        localfs::SymlinkMode::Error,
+    ] {
+        let (outcome, keys, _) = walk_in_mode(request(&tree), mode);
+        assert!(
+            matches!(outcome, ProducerOutcome::WalkCompleted),
+            "{mode:?}"
+        );
+        // Each folder is entered once through a link at most: `a/to_b` is
+        // the first way into `b`, and `a/to_b/to_a` leads back to `a`.
+        assert_eq!(
+            keys,
+            ["prefix/a/f", "prefix/a/to_b/g", "prefix/b/g"],
+            "{mode:?}"
+        );
+    }
 }
