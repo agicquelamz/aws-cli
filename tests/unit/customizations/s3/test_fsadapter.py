@@ -192,6 +192,35 @@ class TestLocalFSOSUtils:
         with pytest.raises(PolicyViolation):
             osutil.open(str(root / 'outlink'), 'rb')
 
+    @pytest.mark.parametrize(
+        'mode',
+        [
+            SymlinkMode.FOLLOW,
+            SymlinkMode.FOLLOW_FILES,
+            SymlinkMode.WITHIN_ROOT,
+            SymlinkMode.ERROR,
+        ],
+    )
+    def test_operand_link_is_followed(self, tmp_path, mode):
+        # s3 cp <link> s3://...: the operand is its own root.
+        outside = tmp_path / 'outside.txt'
+        outside.write_bytes(b'x')
+        link = tmp_path / 'operand'
+        os.symlink(outside, link)
+        gen = FileGenerator(None, '', localfs=_fs(mode))
+        assert [p for p, _ in gen.list_files(str(link), False)] == [str(link)]
+        osutil = LocalFSOSUtils(_fs(mode), str(link))
+        with osutil.open(str(link), 'rb') as f:
+            assert f.read() == b'x'
+
+    def test_operand_link_is_left_out_under_skip(self, tmp_path):
+        outside = tmp_path / 'outside.txt'
+        outside.write_bytes(b'x')
+        link = tmp_path / 'operand'
+        os.symlink(outside, link)
+        gen = FileGenerator(None, '', localfs=_fs(SymlinkMode.SKIP))
+        assert list(gen.list_files(str(link), False)) == []
+
     def test_remove_file_ignores_missing(self, tmp_path):
         osutil = LocalFSOSUtils(_fs(SymlinkMode.FOLLOW))
         osutil.remove_file(str(tmp_path / 'missing'))

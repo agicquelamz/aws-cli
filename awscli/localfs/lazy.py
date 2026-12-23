@@ -32,12 +32,13 @@ def check_native_tls_paths_at_startup(session, verify=None):
     """Check the TLS files botocore will hand to OpenSSL.
 
     See ``awscli.localfs_adapters.native.check_native_tls_paths``. The
-    files are named by configuration, so the symlink mode (set by
-    ``AWS_CLI_FILE_SYMLINKS`` or a flag) never refuses them; only a
-    policy with containment, read-only, special-file or locked-link
-    rules can. Such a policy is registered on the session; without one
-    this returns without reading the configuration, and imports nothing
-    when the layer isn't loaded, so startup is unchanged.
+    files are named paths (see ``FileSystemPolicy``): ``follow`` and
+    ``skip`` follow them, while ``follow-files``, ``within-root`` and
+    ``error`` refuse a broken link or a link to a folder, and a policy
+    with containment, read-only or special-file rules can refuse them
+    too. Without ``AWS_CLI_FILE_SYMLINKS`` set to one of those modes or
+    such a policy on the session, this returns without reading the
+    configuration and imports nothing, so startup is unchanged.
 
     Raises:
         PolicyViolation: a path is refused by the invocation's policy.
@@ -45,10 +46,12 @@ def check_native_tls_paths_at_startup(session, verify=None):
     try:
         fs = session.get_component('localfs')
     except (ValueError, AttributeError, KeyError):
-        return
+        fs = None
     core = sys.modules.get('awscli.localfs.core')
     if core is None or not isinstance(fs, core.LocalFS):
-        return
+        if os.environ.get(_SYMLINKS_ENV_VAR) not in _NAMED_REFUSING_MODES:
+            return
+        fs = get_localfs(session)
     from awscli.localfs_adapters.native import (
         check_native_tls_paths,
         may_refuse_named_native,
@@ -56,6 +59,12 @@ def check_native_tls_paths_at_startup(session, verify=None):
 
     if may_refuse_named_native(fs.policy):
         check_native_tls_paths(session, verify, localfs=fs)
+
+
+# awscli.localfs.policy.SYMLINKS_ENV_VAR, spelled out here so the common
+# case (unset) imports nothing.
+_SYMLINKS_ENV_VAR = 'AWS_CLI_FILE_SYMLINKS'
+_NAMED_REFUSING_MODES = ('follow-files', 'within-root', 'error')
 
 
 def check_environment(environ=None):
@@ -69,10 +78,8 @@ def check_environment(environ=None):
     Raises:
         ConfigurationError: the value is not a symlink mode.
     """
-    # The name is awscli.localfs.policy.SYMLINKS_ENV_VAR, spelled out
-    # so the common case (unset) imports nothing.
     environ = os.environ if environ is None else environ
-    if environ.get('AWS_CLI_FILE_SYMLINKS'):
+    if environ.get(_SYMLINKS_ENV_VAR):
         from awscli.localfs.policy import symlink_mode_from_environment
 
         symlink_mode_from_environment(environ)

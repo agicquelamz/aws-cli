@@ -42,12 +42,39 @@ def outside(tmp_path):
 
 
 class TestNamedPath:
-    @pytest.mark.parametrize('mode', STRICT)
-    def test_named_link_is_refused(self, tmp_path, outside, mode):
+    @pytest.mark.parametrize('mode', list(SymlinkMode))
+    def test_named_link_is_followed(self, tmp_path, outside, mode):
         key = tmp_path / 'key.pem'
         os.symlink(str(outside), str(key))
-        with pytest.raises(PolicyNotEnforceable):
-            _fs(mode).for_native(str(key), consumer='scp')
+        assert _fs(mode).for_native(str(key), consumer='scp') == str(key)
+
+    @pytest.mark.parametrize('mode', [SymlinkMode.FOLLOW, SymlinkMode.SKIP])
+    def test_broken_named_link_is_left_to_the_consumer(self, tmp_path, mode):
+        key = tmp_path / 'key.pem'
+        os.symlink(str(tmp_path / 'missing'), str(key))
+        assert _fs(mode).for_native(str(key)) == str(key)
+
+    def test_broken_named_link_within_root(self, tmp_path):
+        key = tmp_path / 'key.pem'
+        os.symlink(str(tmp_path / 'missing'), str(key))
+        with pytest.raises(PolicyNotEnforceable, match='broken'):
+            _fs(SymlinkMode.WITHIN_ROOT).for_native(str(key))
+
+    def test_broken_named_link_error(self, tmp_path):
+        key = tmp_path / 'key.pem'
+        os.symlink(str(tmp_path / 'missing'), str(key))
+        with pytest.raises(PolicyViolation, match='broken'):
+            _fs(SymlinkMode.ERROR).for_native(str(key))
+
+    def test_named_folder_link_under_follow_files(self, tmp_path):
+        folder = tmp_path / 'certs'
+        folder.mkdir()
+        link = tmp_path / 'certs-link'
+        os.symlink(str(folder), str(link))
+        with pytest.raises(PolicyNotEnforceable, match='folder'):
+            _fs(SymlinkMode.FOLLOW_FILES).for_native(str(link))
+        fs = _fs(SymlinkMode.WITHIN_ROOT)
+        assert fs.for_native(str(link)) == str(link)
 
     def test_default_policy_follows(self, tmp_path, outside):
         key = tmp_path / 'key.pem'
@@ -85,9 +112,25 @@ class TestRecursive:
         fs = LocalFS()
         assert fs.for_native(str(capath), recursive=True) == str(capath)
 
-    def test_linked_folder_is_refused(self, tmp_path, capath):
+    def test_linked_folder_is_followed_and_its_entries_judged(
+        self, tmp_path, capath
+    ):
         link = tmp_path / 'certs-link'
         os.symlink(str(capath), str(link))
-        os.unlink(str(capath / 'ef567890.0'))
         with pytest.raises(PolicyNotEnforceable):
             _fs(SymlinkMode.WITHIN_ROOT).for_native(str(link), recursive=True)
+        os.unlink(str(capath / 'ef567890.0'))
+        fs = _fs(SymlinkMode.WITHIN_ROOT)
+        assert fs.for_native(str(link), recursive=True) == str(link)
+
+    def test_system_style_capath_link(self, tmp_path):
+        # /etc/ssl/certs -> /etc/pki/tls/certs, whose entries link into
+        # the same tree.
+        real = tmp_path / 'pki' / 'certs'
+        real.mkdir(parents=True)
+        (real / 'ca-bundle.crt').write_text('x')
+        os.symlink('ca-bundle.crt', str(real / 'abcd1234.0'))
+        link = tmp_path / 'ssl-certs'
+        os.symlink(str(real), str(link))
+        for mode in (SymlinkMode.WITHIN_ROOT, SymlinkMode.ERROR):
+            assert _fs(mode).for_native(str(link), recursive=True) == str(link)

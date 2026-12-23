@@ -23,7 +23,6 @@ from awscli.localfs import (
     get_localfs,
     localfs_for_command,
 )
-from awscli.localfs_adapters.native import for_named_native
 
 CRT_CONSUMER = 'the CRT S3 client'
 CRT_TLS_CONSUMER = 'the CRT TLS context'
@@ -82,10 +81,10 @@ def refuse_unfollowable_link(fs, path, root, error_cls=PolicyViolation):
 def for_native_config_file(fs, path, consumer):
     """``for_native`` for a file named in configuration (a CA bundle).
 
-    The symlink mode is about reading folders; a configured file is
-    followed as it is today unless a sandbox has fixed the mode.
+    A named path: followed in every mode, but for the exceptions in
+    :class:`FileSystemPolicy`'s docstring.
     """
-    return for_named_native(fs, path, consumer=consumer)
+    return fs.for_native(path, consumer=consumer)
 
 
 class LocalFSOSUtils(OSUtils):

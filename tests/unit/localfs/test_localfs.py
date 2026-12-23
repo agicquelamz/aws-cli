@@ -498,10 +498,12 @@ class TestRemove:
 
 class TestForNative:
     @needs_symlinks
-    def test_refuses_link_when_not_following(self, tree):
+    def test_refuses_link_the_walk_leaves_out(self, tree):
         fs = LocalFS(FileSystemPolicy(symlinks=SymlinkMode.SKIP))
         with pytest.raises(PolicyNotEnforceable):
-            fs.for_native(str(tree / 'key'), consumer='the CRT client')
+            fs.for_native(
+                str(tree / 'key'), root=str(tree), consumer='the CRT client'
+            )
         assert LocalFS().for_native(str(tree / 'key')) == str(tree / 'key')
 
 

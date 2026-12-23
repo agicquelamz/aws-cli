@@ -113,7 +113,8 @@ class PathKind(enum.Enum):
 
 
 # Experiment only: an invocation-wide default, standing in for a global
-# flag or profile setting.
+# flag or profile setting. How each mode treats a path the customer named
+# is in FileSystemPolicy's docstring.
 SYMLINKS_ENV_VAR = 'AWS_CLI_FILE_SYMLINKS'
 
 
@@ -161,6 +162,17 @@ class FileSystemPolicy:
     policy's are not ordered (:meth:`SymlinkMode.tightens`), both apply:
     under ``error``, ``--no-follow-symlinks`` leaves out every link and
     still fails on one that ``error`` refuses.
+
+    The mode is about what a folder walk meets. A path the customer
+    names directly (a CA bundle, a key file, a command's operand) is
+    judged against itself as the root, so a link there resolves inside
+    it: every mode follows it, and only ``skip`` leaves out an operand
+    link (as ``--no-follow-symlinks`` always did for ``s3 cp <link>``);
+    a file handed to another program, such as a CA bundle, is followed
+    under ``skip`` too. The exceptions are a link to a folder under
+    ``follow-files``, and a broken link under ``within-root`` (left out)
+    or ``error`` (refused). In a named folder, such as an OpenSSL
+    ``capath`` or an ``scp`` source, only the entries are judged.
     """
 
     symlinks: SymlinkMode = SymlinkMode.FOLLOW

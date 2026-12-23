@@ -105,8 +105,7 @@ def test_calls_for_native_per_path():
     fs = mock.Mock()
     session = make_session({'ca_bundle': '/ca.pem'})
     check_native_tls_paths(session, localfs=fs)
-    fs.with_policy.assert_called_once_with(symlinks=SymlinkMode.FOLLOW)
-    fs.with_policy.return_value.for_native.assert_called_once_with(
+    fs.for_native.assert_called_once_with(
         '/ca.pem', write=False, consumer='OpenSSL (CA bundle)'
     )
 
@@ -126,14 +125,18 @@ class TestNamedFilesFollowLinks:
         session = make_session({'ca_bundle': linked_bundle})
         check_native_tls_paths(session, localfs=fs)
 
-    def test_locked_mode_refuses(self, linked_bundle):
-        fs = LocalFS(
-            FileSystemPolicy(
-                symlinks=SymlinkMode.SKIP, locked=frozenset({'symlinks'})
-            )
-        )
+    @pytest.mark.parametrize('mode', list(SymlinkMode))
+    def test_no_mode_refuses_a_linked_bundle(self, linked_bundle, mode):
+        fs = LocalFS(FileSystemPolicy(symlinks=mode))
         session = make_session({'ca_bundle': linked_bundle})
-        with pytest.raises(PolicyNotEnforceable):
+        check_native_tls_paths(session, localfs=fs)
+
+    def test_error_refuses_a_broken_bundle(self, tmp_path):
+        link = tmp_path / 'ca-bundle.crt'
+        os.symlink(str(tmp_path / 'missing'), str(link))
+        fs = LocalFS(FileSystemPolicy(symlinks=SymlinkMode.ERROR))
+        session = make_session({'ca_bundle': str(link)})
+        with pytest.raises(PolicyViolation, match='broken'):
             check_native_tls_paths(session, localfs=fs)
 
 
@@ -153,10 +156,24 @@ class TestStartupCheck:
 
     @pytest.mark.parametrize(
         'policy',
-        [FileSystemPolicy(), FileSystemPolicy(symlinks=SymlinkMode.ERROR)],
+        [FileSystemPolicy(), FileSystemPolicy(symlinks=SymlinkMode.SKIP)],
     )
     def test_link_mode_only_reads_nothing(self, policy):
         session = self._session(LocalFS(policy))
+        check_native_tls_paths_at_startup(session)
+        session.get_config_variable.assert_not_called()
+
+    def test_env_mode_that_may_refuse_checks(self, monkeypatch, tmp_path):
+        link = tmp_path / 'ca-bundle.crt'
+        os.symlink(str(tmp_path / 'missing'), str(link))
+        monkeypatch.setenv('AWS_CLI_FILE_SYMLINKS', 'error')
+        session = self._session(None, {'ca_bundle': str(link)})
+        with pytest.raises(PolicyViolation, match='broken'):
+            check_native_tls_paths_at_startup(session)
+
+    def test_env_skip_reads_nothing(self, monkeypatch):
+        monkeypatch.setenv('AWS_CLI_FILE_SYMLINKS', 'skip')
+        session = self._session(None)
         check_native_tls_paths_at_startup(session)
         session.get_config_variable.assert_not_called()
 

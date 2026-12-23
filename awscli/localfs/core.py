@@ -484,12 +484,40 @@ class LocalFS:
                 )
             return None, None
         # ERROR
-        if broken or not inside:
+        if broken:
+            raise PolicyViolation(f'{path} is a broken symbolic link.')
+        if not inside:
             raise PolicyViolation(
                 f'{path} is a symbolic link to {target}, which is outside '
                 f'{_fspath(root)}.'
             )
         return None, None
+
+    def named_link_decision(self, path):
+        """Decide whether a link the customer named directly is followed.
+
+        Returns ``None`` to follow it, or a reason string to refuse it.
+        A named link is judged against itself as the root, so it is
+        inside it, and ``skip`` (which is about what a walk meets) does
+        not apply. See :class:`FileSystemPolicy` for the rule.
+
+        Raises:
+            PolicyViolation: ``error`` mode met a broken link.
+        """
+        p = _fspath(path)
+        if not self.is_link(p, junctions=self.policy.junctions_are_links):
+            return None
+        modes = [
+            m
+            for m in (self.policy.symlinks, self.policy.symlinks_also)
+            if m is not None and m is not SymlinkMode.SKIP
+        ]
+        reason = None
+        for mode in modes:
+            reason = self._one_mode_decision(p, p, mode)[0]
+            if reason is not None:
+                break
+        return reason
 
     def has_link_in_path(self, path, stop_at=None):
         """Return the first symlink among ``path`` and its parents.
@@ -1512,14 +1540,18 @@ class LocalFS:
         consumer opens the path later, so a race window remains.
 
         A link at ``path`` is judged as a walk of ``root`` would judge
-        it; with no ``root`` (a path the customer named), a policy that
-        doesn't follow every link refuses it. Pass ``root`` only when
-        ``path`` was found inside a folder the command was given, never
-        ``path`` itself, which would make every link look contained.
+        it. With no ``root``, ``path`` is one the customer or the
+        configuration named, and is judged by the named-path rule (see
+        :class:`FileSystemPolicy`): it is followed in every mode, except
+        a broken link under ``within-root`` or ``error`` and a link to a
+        folder under ``follow-files``, which are refused. Pass ``root``
+        only when ``path`` was found inside a folder the command was
+        given, never ``path`` itself.
 
         ``recursive`` is for consumers that read a folder and follow the
-        links inside it (``scp -r``, an OpenSSL ``capath``): the folder
-        is walked, and any entry the policy would leave out is refused.
+        links inside it (``scp -r``, an OpenSSL ``capath``): the named
+        folder is judged as above, then walked, and any entry the policy
+        would leave out is refused.
 
         Raises:
             PolicyNotEnforceable: the policy refuses a link here and the
@@ -1546,9 +1578,13 @@ class LocalFS:
                         'through it.'
                     )
         elif not self.policy.follows_links and os.path.islink(p):
-            if root is None or self.link_decision(p, root) is not None:
+            if root is None:
+                reason = self.named_link_decision(p)
+            else:
+                reason = self.link_decision(p, root)
+            if reason is not None:
                 raise PolicyNotEnforceable(
-                    f'{p} is a symbolic link and {what} would follow it.'
+                    f'{p} is a {reason} and {what} would follow it.'
                 )
         if not self.policy.allow_special_files and os.path.exists(p):
             if not stat.S_ISREG(os.stat(p).st_mode) and not os.path.isdir(p):
