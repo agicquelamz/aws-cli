@@ -137,25 +137,98 @@ fn fold_case(value: &OsStr) -> String {
     }
 }
 
-/// `os.path.realpath` in its non-strict form: every link that exists is
-/// resolved, and a missing tail is appended lexically.
+/// The links [`realpath`] follows before it stops resolving, Linux's
+/// `MAXSYMLINKS`.
+const MAX_LINK_HOPS: usize = 40;
+
+/// `os.path.realpath` in its non-strict form.
+///
+/// Every link is resolved, a dangling one included: the path is walked a
+/// component at a time and each link's target is read and resolved in
+/// turn, so `root/x -> /outside/new` resolves to `/outside/new` even though
+/// nothing is there yet. A `..` drops the component before it once that
+/// component is resolved. What does not exist is kept as spelled. A loop
+/// (more than [`MAX_LINK_HOPS`] links) stops the resolution where it is, and
+/// the rest is appended as spelled.
 pub fn realpath(path: &Path) -> PathBuf {
-    let absolute = absolute(path);
-    if let Ok(real) = std::fs::canonicalize(&absolute) {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => return normalize(path),
+        }
+    };
+    if let Ok(real) = std::fs::canonicalize(&joined) {
         return real;
     }
-    let mut tail = Vec::new();
-    let mut head = absolute.as_path();
-    while let Some(parent) = head.parent() {
-        if let Some(name) = head.file_name() {
-            tail.push(name.to_os_string());
+    canonical_prefix(&resolve_links(&joined))
+}
+
+/// `joined`, absolute, with every link along it resolved by reading it.
+fn resolve_links(joined: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    let mut pending: Vec<OsString> = Vec::new();
+    push_front(&mut pending, joined, &mut resolved);
+    let mut hops = 0;
+    while let Some(name) = pending.pop() {
+        if name == ".." {
+            resolved.pop();
+            continue;
         }
-        head = parent;
-        if let Ok(real) = std::fs::canonicalize(head) {
-            return normalize(&tail.iter().rev().fold(real, |path, name| path.join(name)));
+        let candidate = resolved.join(&name);
+        match std::fs::read_link(&candidate).ok() {
+            Some(target) if hops < MAX_LINK_HOPS => {
+                hops += 1;
+                push_front(&mut pending, &target, &mut resolved);
+            }
+            Some(_) => {
+                resolved = candidate;
+                resolved.extend(pending.drain(..).rev());
+                return normalize(&resolved);
+            }
+            None => resolved = candidate,
         }
     }
-    absolute
+    resolved
+}
+
+/// Queues `path`'s components ahead of those still pending (`pending` is a
+/// stack, its next name last). A rooted `path` restarts `resolved` at its
+/// root, as a link to an absolute target does.
+fn push_front(pending: &mut Vec<OsString>, path: &Path, resolved: &mut PathBuf) {
+    let mut root = PathBuf::new();
+    let mut names = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => root.push(component),
+            Component::CurDir => {}
+            Component::ParentDir => names.push(OsString::from("..")),
+            Component::Normal(name) => names.push(name.to_os_string()),
+        }
+    }
+    if !root.as_os_str().is_empty() {
+        *resolved = root;
+    }
+    pending.extend(names.into_iter().rev());
+}
+
+/// `path` with its longest existing ancestor canonicalized, so a path that
+/// only partly exists is spelled as [`std::fs::canonicalize`] spells the
+/// part that does (Windows' `\\?\` form included).
+fn canonical_prefix(path: &Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut head = path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(head) {
+            return tail.iter().rev().fold(real, |path, name| path.join(name));
+        }
+        let (Some(parent), Some(name)) = (head.parent(), head.file_name()) else {
+            return normalize(path);
+        };
+        tail.push(name.to_os_string());
+        head = parent;
+    }
 }
 
 /// `os.path.expanduser` for `~` and `~/...` from `HOME`.

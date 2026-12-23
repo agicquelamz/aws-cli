@@ -151,6 +151,29 @@ fn a_link_at_the_target_is_written_through_replaced_or_refused() -> TestResult {
 }
 
 #[test]
+fn containment_refuses_a_write_through_a_dangling_link_that_escapes() -> TestResult {
+    let scratch = Scratch::new()?;
+    let root = scratch.dir("root")?;
+    let outside = scratch.dir("outside")?;
+    let dangling = scratch.link("root/x", &outside.join("new"))?;
+    let fs = LocalFs::default().with_policy(Overrides {
+        root: Some(Some(root.clone())),
+        ..Overrides::default()
+    })?;
+    let error = fs
+        .open_write(&dangling, WriteOptions::default())
+        .err()
+        .ok_or("opened")?;
+    let violation = crate::violation(&error).ok_or("no policy violation")?;
+    assert_eq!(violation.kind(), crate::ViolationKind::OutsideRoot);
+    assert!(!outside.join("new").exists());
+    let inside = scratch.link("root/y", &root.join("later"))?;
+    write(&fs, &inside, WriteOptions::default(), "kept")?;
+    assert_eq!(std::fs::read_to_string(root.join("later"))?, "kept");
+    Ok(())
+}
+
+#[test]
 fn an_atomic_write_replaces_the_target_only_on_commit() -> TestResult {
     let scratch = Scratch::new()?;
     let path = scratch.file("config", "old")?;

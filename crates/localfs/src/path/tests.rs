@@ -67,3 +67,48 @@ fn expand_vars_matches_expandvars() {
     assert_eq!(expand("${A"), OsString::from("${A"));
     assert_eq!(expand("x$A_y"), OsString::from("x$A_y"));
 }
+
+#[test]
+fn realpath_resolves_a_dangling_link() -> std::io::Result<()> {
+    let scratch = crate::testing::Scratch::new()?;
+    let root = scratch.dir("root")?;
+    let outside = scratch.dir("outside")?;
+    let dangling = scratch.link("root/x", &outside.join("new"))?;
+    assert_eq!(realpath(&dangling), outside.join("new"));
+    assert_eq!(
+        realpath(&dangling.join("deeper")),
+        outside.join("new/deeper")
+    );
+    let relative = scratch.link("root/up", Path::new("../outside/later"))?;
+    assert_eq!(realpath(&relative), outside.join("later"));
+    assert!(!is_within(&realpath(&dangling), &realpath(&root)));
+    Ok(())
+}
+
+#[test]
+fn realpath_resolves_a_link_before_the_parent_reference_after_it() -> std::io::Result<()> {
+    let scratch = crate::testing::Scratch::new()?;
+    let deep = scratch.dir("a/b")?;
+    let link = scratch.link("l", &deep)?;
+    // `l/..` is `a`, not the scratch folder `l` sits in.
+    assert_eq!(
+        realpath(&link.join("../missing")),
+        scratch.path("a/missing")
+    );
+    Ok(())
+}
+
+#[test]
+fn realpath_stops_at_a_link_loop() -> std::io::Result<()> {
+    let scratch = crate::testing::Scratch::new()?;
+    let first = scratch.link("first", &scratch.path("second"))?;
+    scratch.link("second", &first)?;
+    let resolved = realpath(&first.join("tail"));
+    assert!(resolved.ends_with("tail"), "{}", resolved.display());
+    assert!(
+        resolved.starts_with(scratch.root()),
+        "{}",
+        resolved.display()
+    );
+    Ok(())
+}
