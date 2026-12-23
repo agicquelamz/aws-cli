@@ -36,8 +36,13 @@ pub fn run() -> io::Result<crate::HostExitStatus> {
         Ok(files) => files,
         Err(violation) => return report_file_policy_failure(&violation),
     };
-    // Set once per process; a second run in the same process keeps the first.
-    let _ = localfs::install(files);
+    // `run` is called once per process, so nothing installed access before;
+    // never carry on under a policy other than the one just read.
+    if localfs::install(files).is_err() {
+        return Err(io::Error::other(
+            "the file-system policy was already set for this process",
+        ));
+    }
     let install_data = match install_data() {
         Ok(data) => data,
         Err(error) => return report_install_data_failure(&error),
