@@ -99,18 +99,25 @@ impl Writer {
         self.atomic.is_some()
     }
     /// Commits the write: an atomic one is flushed, synced and renamed over
-    /// its target; on failure the temp file is removed.
+    /// its target, and on Unix the folder is synced so the rename survives
+    /// a crash; on failure the temp file is removed.
+    ///
+    /// On Windows a rename that another process's open handle blocks
+    /// (antivirus, an indexer, an editor) is retried for up to a second.
     ///
     /// # Errors
-    /// The flush, sync or rename's.
+    /// The flush, sync or rename's. The folder sync is best effort: the
+    /// target is already replaced when it runs, and some file systems do
+    /// not sync folders.
     pub fn commit(mut self) -> io::Result<()> {
         let Some(mut pending) = self.atomic.take() else {
             return self.file.flush();
         };
         self.file.flush()?;
         self.file.sync_all()?;
-        std::fs::rename(&pending.temp, &pending.target)?;
+        rename_with_retry(&pending.temp, &pending.target)?;
         pending.committed = true;
+        sync_parent(&pending.target);
         Ok(())
     }
     /// The handle of an in-place write.
@@ -335,7 +342,75 @@ fn in_place_options(options: &WriteOptions, link_mode: LinkAtWriteTarget) -> Ope
     open
 }
 
-/// Creates a new temp file beside `target`, named `.<name>.<random>.tmp`.
+/// The longest file name the temp file may have, in bytes: `NAME_MAX` on
+/// Unix file systems, and within Windows' 255 UTF-16 units.
+const MAX_NAME_BYTES: usize = 255;
+
+/// The time [`rename_with_retry`] keeps retrying, and the pause between
+/// attempts, as the agent toolkit's Python writer does.
+#[cfg(windows)]
+const RENAME_RETRY_FOR: Duration = Duration::from_secs(1);
+#[cfg(windows)]
+const RENAME_RETRY_PAUSE: Duration = Duration::from_millis(50);
+
+/// `std::fs::rename`, retried briefly on Windows while another handle
+/// blocks it: access denied, a sharing violation or a lock violation.
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        let deadline = std::time::Instant::now() + RENAME_RETRY_FOR;
+        loop {
+            match std::fs::rename(from, to) {
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                    ) && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(RENAME_RETRY_PAUSE);
+                }
+                result => return result,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    std::fs::rename(from, to)
+}
+
+/// Syncs the folder holding `path`, so a rename into it is durable. Best
+/// effort: errors are ignored.
+fn sync_parent(path: &Path) {
+    #[cfg(unix)]
+    {
+        let directory = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        if let Ok(folder) = File::open(directory) {
+            let _ = folder.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// The temp file's name for a target named `name` and a random `suffix`:
+/// `.<name>.<suffix>.tmp`, with `name` cut at a character boundary so the
+/// whole stays within [`MAX_NAME_BYTES`]. The random suffix keeps a cut
+/// name unique.
+fn temp_name(name: &str, suffix: &str) -> String {
+    let room = MAX_NAME_BYTES.saturating_sub(".".len() + ".".len() + suffix.len() + ".tmp".len());
+    let mut end = name.len().min(room);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(".{}.{suffix}.tmp", &name[..end])
+}
+
+/// Creates a new temp file beside `target`, named by [`temp_name`].
 ///
 /// With `private` it is created 0600, for a caller that sets its final
 /// mode on the handle; otherwise 0666 less the umask, which the kernel
@@ -348,7 +423,7 @@ fn create_temp_beside(target: &Path, private: bool) -> io::Result<(File, PathBuf
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
     for attempt in 0..100u32 {
-        let temp = directory.join(format!(".{name}.{}.tmp", unique_suffix(attempt)));
+        let temp = directory.join(temp_name(&name, &unique_suffix(attempt)));
         let mut open = OpenOptions::new();
         open.write(true).create_new(true);
         #[cfg(unix)]

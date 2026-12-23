@@ -258,6 +258,31 @@ fn an_atomic_write_of_a_new_file_gets_the_mode_a_created_file_gets() -> TestResu
 }
 
 #[test]
+fn an_atomic_write_of_a_longest_name_keeps_its_temp_name_short_enough() -> TestResult {
+    let scratch = Scratch::new()?;
+    let path = scratch.path(&"n".repeat(MAX_NAME_BYTES));
+    let atomic = WriteOptions {
+        atomic: Some(true),
+        ..WriteOptions::default()
+    };
+    write(&LocalFs::default(), &path, atomic, "long")?;
+    assert_eq!(std::fs::read_to_string(&path)?, "long");
+    assert_eq!(std::fs::read_dir(scratch.root())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_temp_name_cuts_the_target_name_at_a_character_boundary() {
+    let suffix = "0123456789abcdef";
+    assert_eq!(temp_name("config", suffix), ".config.0123456789abcdef.tmp");
+    let long = "\u{e9}".repeat(200);
+    let name = temp_name(&long, suffix);
+    assert!(name.len() <= MAX_NAME_BYTES, "{}", name.len());
+    assert!(name.ends_with(".0123456789abcdef.tmp"));
+    assert!(name.len() > MAX_NAME_BYTES - 2);
+}
+
+#[test]
 fn the_policy_can_make_writes_atomic_but_never_appends() -> TestResult {
     let scratch = Scratch::new()?;
     let fs = LocalFs::default().with_policy(Overrides {
