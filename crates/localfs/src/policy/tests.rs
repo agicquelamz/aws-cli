@@ -68,6 +68,43 @@ fn narrow_replaces_fields_and_makes_roots_absolute() -> TestResult {
 }
 
 #[test]
+fn tightens_orders_only_the_modes_that_refuse_a_superset() {
+    use SymlinkMode::{Error, Follow, FollowFiles, Skip, WithinRoot};
+    let tighter = [
+        (FollowFiles, Follow),
+        (WithinRoot, Follow),
+        (Skip, Follow),
+        (Error, Follow),
+        (Skip, FollowFiles),
+        (Skip, WithinRoot),
+        (Error, WithinRoot),
+    ];
+    for new in SymlinkMode::ALL {
+        for old in SymlinkMode::ALL {
+            let expected = new == old || tighter.contains(&(new, old));
+            assert_eq!(new.tightens(old), expected, "{new:?} from {old:?}");
+        }
+    }
+}
+
+#[test]
+fn a_locked_error_mode_cannot_become_skip() -> TestResult {
+    let locked = FileSystemPolicy::default().narrow(Overrides {
+        symlinks: Some(SymlinkMode::Error),
+        lock: vec![Field::Symlinks],
+        ..Overrides::default()
+    })?;
+    for mode in [SymlinkMode::Skip, SymlinkMode::WithinRoot] {
+        let narrowed = locked.narrow(Overrides {
+            symlinks: Some(mode),
+            ..Overrides::default()
+        });
+        assert!(narrowed.is_err(), "{mode:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_locked_field_can_only_tighten() -> TestResult {
     let locked = FileSystemPolicy::default().narrow(Overrides {
         symlinks: Some(SymlinkMode::WithinRoot),

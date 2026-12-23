@@ -205,6 +205,7 @@ fn the_mode_is_a_ceiling_the_flag_only_narrows() {
         mode => LinkPolicy::Decide {
             root: root.clone(),
             mode,
+            skip_kept: false,
         },
     };
     for mode in SymlinkMode::ALL {
@@ -214,11 +215,20 @@ fn the_mode_is_a_ceiling_the_flag_only_narrows() {
             expected(mode),
             "{mode:?}"
         );
-        // `--no-follow-symlinks` narrows to `skip`, and never loosens
-        // `error`, which ranks above it.
+        // `--no-follow-symlinks` narrows to `skip`, but for `error`,
+        // which `skip` would loosen: it leaves out every link `error`
+        // keeps.
+        let narrowed = match mode {
+            SymlinkMode::Error => LinkPolicy::Decide {
+                root: root.clone(),
+                mode,
+                skip_kept: true,
+            },
+            _ => expected(SymlinkMode::Skip),
+        };
         assert_eq!(
             LinkPolicy::from_flag_and_mode(false, mode, &operand),
-            expected(mode.max(SymlinkMode::Skip)),
+            narrowed,
             "{mode:?}"
         );
     }
@@ -341,7 +351,7 @@ fn error_fails_on_a_link_that_escapes_or_is_broken() {
 
 #[cfg(unix)]
 #[test]
-fn no_follow_symlinks_keeps_error_and_narrows_the_rest_to_skip() {
+fn no_follow_symlinks_leaves_out_every_link_in_every_mode() {
     let layout = Layout::new();
     let narrowed = |mode| LinkPolicy::from_flag_and_mode(false, mode, &layout.root);
     for mode in [
@@ -357,8 +367,37 @@ fn no_follow_symlinks_keeps_error_and_narrows_the_rest_to_skip() {
         );
         assert!(!policy.drops(&layout.root.join("file.txt")).unwrap());
     }
-    let error = narrowed(SymlinkMode::Error);
-    assert!(error.drops(&layout.root.join("out-file")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn no_follow_symlinks_under_error_leaves_out_inside_links_and_fails_on_the_rest() {
+    let layout = Layout::new();
+    let error = LinkPolicy::from_flag_and_mode(false, SymlinkMode::Error, &layout.root);
+    let path = |name: &str| layout.root.join(name);
+    for name in ["in-file", "in-folder"] {
+        assert!(error.drops(&path(name)).unwrap(), "{name}");
+        assert!(error.skips_download(&path(name)).unwrap(), "{name}");
+    }
+    assert!(error.skips_download(&path("in-folder/x.txt")).unwrap());
+    assert!(!error.drops(&path("file.txt")).unwrap());
+    assert!(!error.skips_download(&path("sub/x.txt")).unwrap());
+    for name in ["out-file", "out-folder", "broken"] {
+        assert!(error.drops(&path(name)).is_err(), "{name}");
+        assert!(error.skips_download(&path(name)).is_err(), "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn no_follow_symlinks_under_error_leaves_out_a_linked_operand() {
+    let layout = Layout::new();
+    let path = |name: &str| layout.root.join(name);
+    // A link named as the operand is left out, as `skip` leaves it out.
+    let operand = LinkPolicy::from_flag_and_mode(false, SymlinkMode::Error, &path("in-file"));
+    assert!(operand.drops_operand().unwrap());
+    let folder = LinkPolicy::from_flag_and_mode(false, SymlinkMode::Error, &path("in-folder"));
+    assert!(folder.drops_root().unwrap());
 }
 
 #[cfg(unix)]

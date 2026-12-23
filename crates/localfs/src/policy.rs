@@ -11,17 +11,18 @@ use std::path::{Path, PathBuf};
 /// bootstrap policy ([`FileSystemPolicy::from_environment`]) reads it.
 ///
 /// The mode it sets is a ceiling for the commands that walk folders: a
-/// command's flag can only narrow it, in [`SymlinkMode`]'s tightening
-/// order, and never loosens it. The s3 commands' `--follow-symlinks` binds
-/// to true when absent, so it leaves the mode as it is, and
-/// `--no-follow-symlinks` narrows it to `skip` (`error` stays `error`).
+/// command's flag can only narrow it ([`SymlinkMode::tightens`]), and never
+/// loosens it. The s3 commands' `--follow-symlinks` binds to true when
+/// absent, so it leaves the mode as it is, and `--no-follow-symlinks`
+/// narrows it to `skip`; under `error` it leaves out every link and still
+/// fails on one that `error` refuses.
 pub const SYMLINKS_ENV_VAR: &str = "AWS_CLI_FILE_SYMLINKS";
 
 /// What a folder walk does when it meets a symbolic link.
 ///
-/// The order is the tightening order: each mode refuses at least what the
-/// ones before it refuse.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// The modes are only partly ordered: [`SymlinkMode::tightens`] says when
+/// one refuses at least what another refuses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SymlinkMode {
     /// Follow every link.
     #[default]
@@ -44,6 +45,37 @@ impl SymlinkMode {
         Self::Skip,
         Self::Error,
     ];
+    /// Whether moving from `than` to `self` loosens nothing: for every
+    /// kind of link, `self` follows it only if `than` does, and lets the
+    /// walk go on past it only if `than` does.
+    ///
+    /// Following is looser than leaving out, which is looser than failing.
+    /// `follow` is the loosest mode. `within-root` is tighter than `follow`,
+    /// and both `skip` and `error` are tighter than it. `follow-files` is
+    /// tighter than `follow` and looser than `skip`. No other pair is
+    /// ordered: `skip` leaves out a link inside the root that `error`
+    /// follows, and `error` fails on one that `skip` only leaves out;
+    /// `follow-files` leaves out a link to a folder inside the root that
+    /// `within-root` and `error` follow.
+    pub fn tightens(self, than: Self) -> bool {
+        LinkKind::ALL
+            .into_iter()
+            .all(|kind| self.handles(kind) >= than.handles(kind))
+    }
+    /// What the mode does with a link of `kind`.
+    fn handles(self, kind: LinkKind) -> Handling {
+        use Handling::{Fail, Follow, LeaveOut};
+        match (self, kind) {
+            (Self::Follow, _) => Follow,
+            (Self::FollowFiles, LinkKind::InsideFolder | LinkKind::OutsideFolder) => LeaveOut,
+            (Self::FollowFiles, _) => Follow,
+            (Self::WithinRoot, LinkKind::InsideFile | LinkKind::InsideFolder) => Follow,
+            (Self::WithinRoot, _) => LeaveOut,
+            (Self::Skip, _) => LeaveOut,
+            (Self::Error, LinkKind::InsideFile | LinkKind::InsideFolder) => Follow,
+            (Self::Error, _) => Fail,
+        }
+    }
     /// The value the command line and the environment spell.
     pub fn name(self) -> &'static str {
         match self {
@@ -70,6 +102,34 @@ impl SymlinkMode {
                 ))
             })
     }
+}
+
+/// The kinds of link a [`SymlinkMode`] tells apart, for
+/// [`SymlinkMode::tightens`].
+#[derive(Debug, Clone, Copy)]
+enum LinkKind {
+    InsideFile,
+    InsideFolder,
+    OutsideFile,
+    OutsideFolder,
+    Broken,
+}
+impl LinkKind {
+    const ALL: [Self; 5] = [
+        Self::InsideFile,
+        Self::InsideFolder,
+        Self::OutsideFile,
+        Self::OutsideFolder,
+        Self::Broken,
+    ];
+}
+
+/// What a [`SymlinkMode`] does with a link, loosest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Handling {
+    Follow,
+    LeaveOut,
+    Fail,
 }
 
 /// What a write does when its target path is a symbolic link.
@@ -306,7 +366,7 @@ impl FileSystemPolicy {
         let checks = [
             (
                 Field::Symlinks,
-                overrides.symlinks.map(|new| new >= self.symlinks),
+                overrides.symlinks.map(|new| new.tightens(self.symlinks)),
             ),
             (
                 Field::LinkAtWriteTarget,

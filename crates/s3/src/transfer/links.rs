@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 /// The environment variable sets a ceiling and a command flag can only
 /// narrow it. `--follow-symlinks` binds to true when absent, so it cannot
 /// be told from an explicit one and never loosens the mode;
-/// `--no-follow-symlinks` narrows it to at least `skip` (see
-/// [`LinkPolicy::from_flag_and_mode`]).
+/// `--no-follow-symlinks` leaves out every link, and under `error` still
+/// fails on one `error` refuses (see [`LinkPolicy::from_flag_and_mode`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum LinkPolicy {
     /// Follow every link, upstream's default and `--follow-symlinks`.
@@ -39,6 +39,9 @@ pub enum LinkPolicy {
         root: PathBuf,
         /// `FollowFiles`, `WithinRoot` or `Error`.
         mode: SymlinkMode,
+        /// Also leave out every link `mode` keeps: `--no-follow-symlinks`
+        /// under `error`, which still fails on a link `error` refuses.
+        skip_kept: bool,
     },
 }
 impl LinkPolicy {
@@ -59,15 +62,20 @@ impl LinkPolicy {
     ///
     /// The mode is the ceiling. The flag binds to true when absent, so it
     /// cannot be told from an explicit `--follow-symlinks` and keeps the
-    /// mode as it is; `--no-follow-symlinks` narrows it to `skip`, or keeps
-    /// `error`, which the tightening order ranks above `skip`.
+    /// mode as it is. `--no-follow-symlinks` leaves out every link: every
+    /// mode narrows to `skip`, but for `error`, which `skip` would loosen
+    /// ([`SymlinkMode::tightens`]): it leaves out the links `error` follows
+    /// and still fails on the others.
     pub fn from_flag_and_mode(follow_symlinks: bool, mode: SymlinkMode, operand: &Path) -> Self {
-        let mode = if follow_symlinks {
-            mode
-        } else {
-            mode.max(SymlinkMode::Skip)
-        };
-        Self::for_mode(mode, operand)
+        match (follow_symlinks, mode) {
+            (true, mode) => Self::for_mode(mode, operand),
+            (false, SymlinkMode::Error) => Self::Decide {
+                root: crate::local_path::absolute_path(Path::new(""), operand),
+                mode,
+                skip_kept: true,
+            },
+            (false, _) => Self::for_mode(SymlinkMode::Skip, operand),
+        }
     }
     fn for_mode(mode: SymlinkMode, operand: &Path) -> Self {
         let root = || crate::local_path::absolute_path(Path::new(""), operand);
@@ -75,7 +83,11 @@ impl LinkPolicy {
             SymlinkMode::Follow => Self::Follow,
             SymlinkMode::Skip => Self::Skip { root: root() },
             SymlinkMode::FollowFiles | SymlinkMode::WithinRoot | SymlinkMode::Error => {
-                Self::Decide { root: root(), mode }
+                Self::Decide {
+                    root: root(),
+                    mode,
+                    skip_kept: false,
+                }
             }
         }
     }
@@ -87,7 +99,11 @@ impl LinkPolicy {
         match self {
             Self::Follow => Ok(false),
             Self::Skip { .. } => Ok(is_symlink(path)),
-            Self::Decide { root, mode } => walk_drops(path, root, *mode),
+            Self::Decide {
+                root,
+                mode,
+                skip_kept,
+            } => walk_drops(path, root, *mode, *skip_kept),
         }
     }
     /// Whether a single upload drops its source, the operand.
@@ -102,7 +118,11 @@ impl LinkPolicy {
         match self {
             Self::Follow => Ok(false),
             Self::Skip { root } => Ok(is_symlink(root)),
-            Self::Decide { root, mode } => walk_drops(root, root, *mode),
+            Self::Decide {
+                root,
+                mode,
+                skip_kept,
+            } => walk_drops(root, root, *mode, *skip_kept),
         }
     }
     /// Whether a walk names nothing from its root, a link to a directory.
@@ -118,9 +138,13 @@ impl LinkPolicy {
         match self {
             Self::Follow => Ok(false),
             Self::Skip { root } => Ok(is_directory(root) && is_symlink(root)),
-            Self::Decide { root, mode } => {
-                Ok(is_directory(root) && is_symlink(root) && walk_drops(root, root, *mode)?)
-            }
+            Self::Decide {
+                root,
+                mode,
+                skip_kept,
+            } => Ok(is_directory(root)
+                && is_symlink(root)
+                && walk_drops(root, root, *mode, *skip_kept)?),
         }
     }
     /// Whether a download to `destination` would follow a link it skips.
@@ -163,8 +187,13 @@ impl LinkPolicy {
         match self {
             Self::Follow => Ok(false),
             Self::Skip { .. } => Ok(is_link(path)),
-            Self::Decide { root, mode } => {
-                decides_to_drop(path, root, *mode, LinkTest::Redirect, None)
+            Self::Decide {
+                root,
+                mode,
+                skip_kept,
+            } => {
+                let query = query(*mode, LinkTest::Redirect, None);
+                decides_to_drop(path, root, query, *skip_kept)
             }
         }
     }
@@ -173,28 +202,39 @@ impl LinkPolicy {
 /// Whether a walk (or a single upload) leaves out the link at `path`, as
 /// upstream's file generator asks: links only, and a link to the folder
 /// being listed or a parent of it is a loop.
-fn walk_drops(path: &Path, root: &Path, mode: SymlinkMode) -> Result<bool, PolicyViolation> {
-    let listed = crate::local_path::dir_name(path);
-    decides_to_drop(path, root, mode, LinkTest::Symlink, Some(listed))
-}
-
-/// Whether localfs's link decision for `mode` leaves out the link at
-/// `path`, judged from `root`; a path that is no link is kept.
-fn decides_to_drop(
+fn walk_drops(
     path: &Path,
     root: &Path,
     mode: SymlinkMode,
-    test: LinkTest,
-    current_dir: Option<&Path>,
+    skip_kept: bool,
 ) -> Result<bool, PolicyViolation> {
-    let query = LinkQuery {
+    let listed = crate::local_path::dir_name(path);
+    let query = query(mode, LinkTest::Symlink, Some(listed));
+    decides_to_drop(path, root, query, skip_kept)
+}
+
+fn query(mode: SymlinkMode, test: LinkTest, current_dir: Option<&Path>) -> LinkQuery<'_> {
+    LinkQuery {
         mode: Some(mode),
         test,
         current_dir,
-    };
-    Ok(localfs::invocation()
-        .link_decision(path, root, query)?
-        .is_some())
+    }
+}
+
+/// Whether localfs's link decision for `query` leaves out the link at
+/// `path`, judged from `root`; a path that is no link is kept. With
+/// `skip_kept`, a link the decision keeps is left out too, once the
+/// decision has had the chance to fail.
+fn decides_to_drop(
+    path: &Path,
+    root: &Path,
+    query: LinkQuery<'_>,
+    skip_kept: bool,
+) -> Result<bool, PolicyViolation> {
+    let fs = localfs::invocation();
+    let test = query.test;
+    let dropped = fs.link_decision(path, root, query)?.is_some();
+    Ok(dropped || (skip_kept && fs.is_link(path, test)))
 }
 
 /// Whether `path` is a symbolic link, as `os.path.islink` decides.
