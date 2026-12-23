@@ -26,6 +26,7 @@ import types
 
 from s3transfer.utils import OSUtils, ReadFileChunk
 
+from awscli.customizations.s3.utils import create_warning, relative_path
 from awscli.localfs import (
     LocalFS,
     PolicyViolation,
@@ -102,8 +103,8 @@ def refuse_link_root(fs, path, session=None):
     Raises:
         PolicyViolation: the env mode leaves out the root.
     """
-    env_mode = get_localfs(session).policy.symlinks
-    if not isinstance(env_mode, SymlinkMode) or env_mode is SymlinkMode.FOLLOW:
+    env_mode = env_link_mode(session)
+    if env_mode is None:
         return
     root = path.rstrip('/\\') or path
     if not os.path.isdir(root):
@@ -115,6 +116,103 @@ def refuse_link_root(fs, path, session=None):
             f'{env_mode.value} leaves out, so the command would see an '
             'empty folder. Name the folder it points to instead.'
         )
+
+
+def env_link_mode(session=None):
+    """The mode ``AWS_CLI_FILE_SYMLINKS`` set, or ``None`` for ``follow``.
+
+    Read from the session's layer, whose link mode is the invocation's
+    (a command's flag narrows only the command's own copy).
+    """
+    mode = get_localfs(session).policy.symlinks
+    if not isinstance(mode, SymlinkMode) or mode is SymlinkMode.FOLLOW:
+        return None
+    return mode
+
+
+class AliasedDeleteGuard:
+    """Keeps a ``sync --delete`` download from removing a paired file.
+
+    Under the opt-in link modes the local listing can name one file
+    twice: ``dir/alias -> dir/real`` lists ``alias/f`` and ``real/f``.
+    When S3 holds only ``alias/f``, ``real/f`` is destination-only, and
+    deleting it would delete the file ``alias/f`` was just paired with;
+    when S3 holds only ``real/f``, deleting ``alias/f`` goes through the
+    link and deletes it too. v2 deletes both ways, and so do the default
+    policy and ``--no-follow-symlinks`` (whose listing names no link).
+
+    Wraps the sync ``Comparator``: local deletes wait until both listings
+    have been read, then each is kept, with a warning (exit status 2, as
+    for other skips), when it goes through a link to a folder below
+    ``root`` or its real path is that of a paired local file. Real paths,
+    not inodes, so a hard link elsewhere is still deleted, as in the Rust
+    layer.
+    """
+
+    THROUGH_LINK = 'It is reached through a symbolic link to a folder.'
+    SAME_FILE = 'It is the same file as one the sync pairs.'
+
+    def __init__(self, comparator, root, result_queue, fs):
+        self._comparator = comparator
+        self._root = os.path.abspath(root)
+        self._result_queue = result_queue
+        self._fs = fs
+
+    def call(self, src_files, dest_files):
+        s3_keys = set()
+        local = []
+
+        def record_s3(files):
+            for f in files:
+                s3_keys.add(f.compare_key)
+                yield f
+
+        def record_local(files):
+            for f in files:
+                local.append((f.compare_key, f.src))
+                yield f
+
+        deferred = []
+        for f in self._comparator.call(
+            record_s3(src_files), record_local(dest_files)
+        ):
+            if f.operation_name == 'delete' and f.src_type == 'local':
+                deferred.append(f)
+            else:
+                yield f
+        paired = {
+            os.path.realpath(path) for key, path in local if key in s3_keys
+        }
+        for f in deferred:
+            reason = None
+            if self._through_link(f.src):
+                reason = self.THROUGH_LINK
+            elif os.path.realpath(f.src) in paired:
+                reason = self.SAME_FILE
+            if reason is None:
+                yield f
+                continue
+            self._result_queue.put(
+                create_warning(
+                    None,
+                    f'Skipping delete of {relative_path(f.src)}. {reason}',
+                    skip_file=False,
+                )
+            )
+
+    def _through_link(self, path):
+        # A link named as the path itself is removed, which leaves its
+        # target alone; only its parents below the root count.
+        parent = os.path.dirname(os.path.abspath(path))
+        root = os.path.normcase(self._root.rstrip(os.sep) or os.sep)
+        while os.path.normcase(parent) != root:
+            if self._fs.is_link(parent, junctions=True):
+                return True
+            up = os.path.dirname(parent)
+            if up == parent:
+                return False
+            parent = up
+        return False
 
 
 def for_native_config_file(fs, path, consumer):

@@ -1367,3 +1367,54 @@ class TestSyncCaseConflict(BaseS3TransferCommandTest):
             self.get_object_response(),
         ]
         self.run_cmd(cmd, expected_rc=0)
+
+
+@skip_if_windows('Symlink tests only supported on mac/linux')
+class TestSyncDeleteThroughAliases(BaseS3TransferCommandTest):
+    prefix = 's3 sync'
+
+    # dir/alias -> dir/real lists real/f twice under the opt-in modes.
+    def _tree(self):
+        real = self.files.create_file(os.path.join('real', 'f'), 'mycontent')
+        os.symlink(
+            os.path.join(self.files.rootdir, 'real'),
+            os.path.join(self.files.rootdir, 'alias'),
+        )
+        return real
+
+    def _sync(self, s3_key, expected_rc, mode=None):
+        if mode is not None:
+            self.environ['AWS_CLI_FILE_SYMLINKS'] = mode
+        cmdline = (
+            f'{self.prefix} s3://bucket {self.files.rootdir} --delete '
+            '--size-only'
+        )
+        self.parsed_responses = [self.list_objects_response([s3_key], Size=9)]
+        return self.run_cmd(cmdline, expected_rc=expected_rc)
+
+    def test_same_file_is_kept_under_within_root(self):
+        real = self._tree()
+        _, stderr, _ = self._sync('alias/f', 2, 'within-root')
+        self.assertTrue(os.path.exists(real))
+        self.assertIn(
+            'warning: Skipping delete of '
+            f'{relative_path(real)}. It is the same file as one the sync '
+            'pairs.',
+            stderr,
+        )
+
+    def test_delete_through_a_folder_link_is_kept(self):
+        real = self._tree()
+        alias = os.path.join(self.files.rootdir, 'alias', 'f')
+        _, stderr, _ = self._sync('real/f', 2, 'within-root')
+        self.assertTrue(os.path.exists(real))
+        self.assertIn(
+            f'warning: Skipping delete of {relative_path(alias)}. It is '
+            'reached through a symbolic link to a folder.',
+            stderr,
+        )
+
+    def test_default_policy_deletes_as_v2(self):
+        real = self._tree()
+        self._sync('alias/f', 0)
+        self.assertFalse(os.path.exists(real))

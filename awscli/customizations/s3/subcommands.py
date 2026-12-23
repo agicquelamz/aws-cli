@@ -37,6 +37,8 @@ from awscli.customizations.s3.fileinfo import FileInfo
 from awscli.customizations.s3.fileinfobuilder import FileInfoBuilder
 from awscli.customizations.s3.filters import create_filter
 from awscli.customizations.s3.fsadapter import (
+    AliasedDeleteGuard,
+    env_link_mode,
     localfs_from_params,
     localfs_with_follow,
     refuse_link_root,
@@ -1618,6 +1620,11 @@ class CommandArchitecture:
 
         sync_strategies = self.choose_sync_strategies()
 
+        comparator = Comparator(**sync_strategies)
+        if paths_type == 's3local' and env_link_mode(self.session):
+            comparator = AliasedDeleteGuard(
+                comparator, files['dest']['path'], result_queue, localfs
+            )
         command_dict = {}
         if self.cmd == 'sync':
             command_dict = {
@@ -1627,7 +1634,7 @@ class CommandArchitecture:
                     create_filter(self.parameters),
                     create_filter(self.parameters),
                 ],
-                'comparator': [Comparator(**sync_strategies)],
+                'comparator': [comparator],
                 'file_info_builder': [file_info_builder],
                 's3_handler': [s3_transfer_handler],
             }
