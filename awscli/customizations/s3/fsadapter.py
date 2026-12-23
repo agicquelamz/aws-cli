@@ -29,9 +29,11 @@ from s3transfer.utils import OSUtils, ReadFileChunk
 from awscli.localfs import (
     LocalFS,
     PolicyViolation,
+    SymlinkMode,
     get_localfs,
     localfs_for_command,
 )
+from awscli.localfs.policy import SYMLINKS_ENV_VAR
 
 CRT_CONSUMER = 'the CRT S3 client'
 CRT_TLS_CONSUMER = 'the CRT TLS context'
@@ -85,6 +87,34 @@ def refuse_unfollowable_link(fs, path, root, error_cls=PolicyViolation):
         return
     if fs.link_decision(path, root) is not None:
         raise error_cls(f'{path} is a symbolic link.')
+
+
+def refuse_link_root(fs, path, session=None):
+    """Refuse a local folder operand that is a link the policy leaves out.
+
+    Under ``AWS_CLI_FILE_SYMLINKS=skip`` or ``follow-files``, a folder
+    operand that is itself a link (or, on Windows, a junction) would be
+    left out, so the listing would be empty and ``sync --delete`` would
+    remove every object under the prefix. Only the env modes refuse it:
+    v2's ``--no-follow-symlinks`` lists nothing for such a root, and
+    still does.
+
+    Raises:
+        PolicyViolation: the env mode leaves out the root.
+    """
+    env_mode = get_localfs(session).policy.symlinks
+    if not isinstance(env_mode, SymlinkMode) or env_mode is SymlinkMode.FOLLOW:
+        return
+    root = path.rstrip('/\\') or path
+    if not os.path.isdir(root):
+        return
+    reason = fs.link_decision(root, root)
+    if reason is not None:
+        raise PolicyViolation(
+            f'{root} is a {reason}, which {SYMLINKS_ENV_VAR}='
+            f'{env_mode.value} leaves out, so the command would see an '
+            'empty folder. Name the folder it points to instead.'
+        )
 
 
 def for_native_config_file(fs, path, consumer):

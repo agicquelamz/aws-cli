@@ -22,6 +22,7 @@ from awscli.customizations.s3.fsadapter import (
     LocalFSOSUtils,
     localfs_from_params,
     localfs_with_follow,
+    refuse_link_root,
 )
 from awscli.customizations.s3.subcommands import (
     FOLLOW_SYMLINKS,
@@ -163,6 +164,54 @@ class TestFileGeneratorWithinRoot:
         (root / 'a.txt').write_text('a')
         os.symlink(root / 'a.txt', root / 'inlink')
         assert self._list(str(root), SymlinkMode.SKIP) == ['a.txt']
+
+
+class TestRefuseLinkRoot:
+    @pytest.fixture
+    def junction_root(self, tmp_path):
+        # A junction modeled with the injectable test, on any platform.
+        real = tmp_path / 'real'
+        real.mkdir()
+        (real / 'a.txt').write_text('a')
+        return str(real)
+
+    def _fs(self, mode, root, junctions=True):
+        return LocalFS(
+            FileSystemPolicy(symlinks=mode, junctions_are_links=junctions),
+            is_junction=lambda p: os.fspath(p).rstrip(os.sep) == root,
+        )
+
+    @pytest.mark.parametrize('mode', ['skip', 'follow-files'])
+    def test_env_mode_refuses_a_junction_root(
+        self, monkeypatch, junction_root, mode
+    ):
+        monkeypatch.setenv(SYMLINKS_ENV_VAR, mode)
+        fs = self._fs(SymlinkMode(mode), junction_root)
+        with pytest.raises(PolicyViolation, match='empty folder'):
+            refuse_link_root(fs, junction_root + os.sep)
+
+    @pytest.mark.parametrize('mode', ['within-root', 'error'])
+    def test_modes_that_keep_the_root(self, monkeypatch, junction_root, mode):
+        monkeypatch.setenv(SYMLINKS_ENV_VAR, mode)
+        refuse_link_root(
+            self._fs(SymlinkMode(mode), junction_root), junction_root
+        )
+
+    def test_no_follow_symlinks_keeps_v2(self, no_env_policy, junction_root):
+        # v2's --no-follow-symlinks lists nothing for a link root, and
+        # never sees a junction.
+        fs = self._fs(SymlinkMode.SKIP, junction_root, junctions=False)
+        refuse_link_root(fs, junction_root)
+
+    @skip_if_windows('Symlink tests only supported on mac/linux')
+    def test_env_skip_refuses_a_symlink_root(self, monkeypatch, tmp_path):
+        monkeypatch.setenv(SYMLINKS_ENV_VAR, 'skip')
+        (tmp_path / 'real').mkdir()
+        link = tmp_path / 'link'
+        os.symlink(tmp_path / 'real', link)
+        fs = LocalFS(FileSystemPolicy(symlinks=SymlinkMode.SKIP))
+        with pytest.raises(PolicyViolation):
+            refuse_link_root(fs, str(link) + os.sep)
 
 
 @skip_if_windows('Symlink tests only supported on mac/linux')

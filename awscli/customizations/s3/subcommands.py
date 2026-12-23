@@ -39,6 +39,7 @@ from awscli.customizations.s3.filters import create_filter
 from awscli.customizations.s3.fsadapter import (
     localfs_from_params,
     localfs_with_follow,
+    refuse_link_root,
 )
 from awscli.customizations.s3.s3handler import S3TransferHandlerFactory
 from awscli.customizations.s3.syncstrategy.base import (
@@ -1556,6 +1557,8 @@ class CommandArchitecture:
         operation_name = cmd_translation[paths_type]
 
         localfs = localfs_from_params(self.parameters, self.session)
+        if files['dir_op'] and files['src']['type'] == 'local':
+            refuse_link_root(localfs, files['src']['path'], self.session)
         skip_report = SkipReport()
         fgen_kwargs = {
             'client': self._source_client,
