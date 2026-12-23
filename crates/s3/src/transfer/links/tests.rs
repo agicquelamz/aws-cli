@@ -34,7 +34,8 @@ fn the_policy_roots_at_the_operand_without_its_separator() {
     assert_eq!(
         LinkPolicy::from_flag(false, Path::new(&separated)),
         LinkPolicy::Skip {
-            root: operand.clone()
+            root: operand.clone(),
+            walk_test: LinkTest::Symlink,
         }
     );
     assert_eq!(LinkPolicy::from_flag(true, &operand), LinkPolicy::Follow);
@@ -43,7 +44,8 @@ fn the_policy_roots_at_the_operand_without_its_separator() {
     assert_eq!(
         LinkPolicy::from_flag(false, Path::new(r"\\server\share\dir\dest\")),
         LinkPolicy::Skip {
-            root: PathBuf::from(r"\\server\share\dir\dest")
+            root: PathBuf::from(r"\\server\share\dir\dest"),
+            walk_test: LinkTest::Symlink,
         }
     );
 }
@@ -199,14 +201,21 @@ fn a_walk_drops_links_and_a_root_that_links_to_a_directory() {
 fn the_mode_is_a_ceiling_the_flag_only_narrows() {
     let operand = std::env::temp_dir().join("dest");
     let root = operand.clone();
+    // A mode the environment opted in to counts junctions in its walks.
+    let skip = |walk_test| LinkPolicy::Skip {
+        root: root.clone(),
+        walk_test,
+    };
+    let decide = |mode, skip_kept| LinkPolicy::Decide {
+        root: root.clone(),
+        mode,
+        skip_kept,
+        walk_test: LinkTest::Redirect,
+    };
     let expected = |mode| match mode {
         SymlinkMode::Follow => LinkPolicy::Follow,
-        SymlinkMode::Skip => LinkPolicy::Skip { root: root.clone() },
-        mode => LinkPolicy::Decide {
-            root: root.clone(),
-            mode,
-            skip_kept: false,
-        },
+        SymlinkMode::Skip => skip(LinkTest::Redirect),
+        mode => decide(mode, false),
     };
     for mode in SymlinkMode::ALL {
         // The flag binds to true when absent: the mode stands as it is.
@@ -217,20 +226,34 @@ fn the_mode_is_a_ceiling_the_flag_only_narrows() {
         );
         // `--no-follow-symlinks` narrows to `skip`, but for `error`,
         // which `skip` would loosen: it leaves out every link `error`
-        // keeps.
+        // keeps. Alone, it counts symbolic links only, as upstream does.
         let narrowed = match mode {
-            SymlinkMode::Error => LinkPolicy::Decide {
-                root: root.clone(),
-                mode,
-                skip_kept: true,
-            },
-            _ => expected(SymlinkMode::Skip),
+            SymlinkMode::Follow => skip(LinkTest::Symlink),
+            SymlinkMode::Error => decide(mode, true),
+            _ => skip(LinkTest::Redirect),
         };
         assert_eq!(
             LinkPolicy::from_flag_and_mode(false, mode, &operand),
             narrowed,
             "{mode:?}"
         );
+    }
+}
+
+#[test]
+fn only_an_opted_in_mode_counts_junctions_in_its_walks() {
+    let operand = std::env::temp_dir().join("dest");
+    let walk_test =
+        |follow, mode| LinkPolicy::from_flag_and_mode(follow, mode, &operand).walk_test();
+    assert_eq!(walk_test(true, SymlinkMode::Follow), LinkTest::Symlink);
+    assert_eq!(walk_test(false, SymlinkMode::Follow), LinkTest::Symlink);
+    assert_eq!(
+        LinkPolicy::from_flag(false, &operand).walk_test(),
+        LinkTest::Symlink
+    );
+    for mode in SymlinkMode::ALL.into_iter().skip(1) {
+        assert_eq!(walk_test(true, mode), LinkTest::Redirect, "{mode:?}");
+        assert_eq!(walk_test(false, mode), LinkTest::Redirect, "{mode:?}");
     }
 }
 

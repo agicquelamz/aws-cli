@@ -20,7 +20,7 @@ pub struct LocalFs {
 }
 
 /// Which redirects count as links.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum LinkTest {
     /// Symbolic links only (`os.path.islink`).
     #[default]

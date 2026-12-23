@@ -16,6 +16,13 @@ use std::path::{Path, PathBuf};
 /// The exceptions are a link to a folder under `follow-files`, and a
 /// broken link under `within-root` (left out) or `error` (refused); see
 /// [`localfs::SYMLINKS_ENV_VAR`] and [`LinkPolicy::drops_operand`].
+///
+/// A walk's link test is upstream's `os.path.islink`, symbolic links only,
+/// unless `AWS_CLI_FILE_SYMLINKS` opted in to a mode: then a junction is a
+/// link too, as the Python layer's opt-in modes judge it, so `within-root`
+/// and `error` cannot follow one out of the root on Windows. The checks on
+/// the way to a download, and before a delete, count junctions in every
+/// mode, as upstream's `_is_unfollowable_link` does.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum LinkPolicy {
     /// Follow every link, upstream's default and `--follow-symlinks`.
@@ -31,6 +38,8 @@ pub enum LinkPolicy {
         /// The local operand as `abspath` spells it, which both of upstream's
         /// checks start from: no separator ends it but the filesystem root's.
         root: PathBuf,
+        /// What a walk counts as a link ([`LinkPolicy::walk_test`]).
+        walk_test: LinkTest,
     },
     /// `follow-files`, `within-root` or `error`: localfs's link decision
     /// ([`localfs::LocalFs::link_decision`]) judges each link from the same
@@ -48,6 +57,8 @@ pub enum LinkPolicy {
         /// Also leave out every link `mode` keeps: `--no-follow-symlinks`
         /// under `error`, which still fails on a link `error` refuses.
         skip_kept: bool,
+        /// What a walk counts as a link ([`LinkPolicy::walk_test`]).
+        walk_test: LinkTest,
     },
 }
 impl LinkPolicy {
@@ -61,7 +72,7 @@ impl LinkPolicy {
         } else {
             SymlinkMode::Skip
         };
-        Self::for_mode(mode, operand)
+        Self::for_mode(mode, operand, LinkTest::Symlink)
     }
     /// The policy for `--follow-symlinks` and the invocation's
     /// `AWS_CLI_FILE_SYMLINKS` mode.
@@ -72,29 +83,53 @@ impl LinkPolicy {
     /// mode narrows to `skip`, but for `error`, which `skip` would loosen
     /// ([`SymlinkMode::tightens`]): it leaves out the links `error` follows
     /// and still fails on the others.
+    ///
+    /// Any mode but `follow` is one `AWS_CLI_FILE_SYMLINKS` opted in to,
+    /// whose walks count junctions as links ([`LinkPolicy::walk_test`]);
+    /// unset, the mode is `follow`, and `--no-follow-symlinks` counts
+    /// symbolic links only, as upstream does.
     pub fn from_flag_and_mode(follow_symlinks: bool, mode: SymlinkMode, operand: &Path) -> Self {
+        let walk_test = if mode == SymlinkMode::Follow {
+            LinkTest::Symlink
+        } else {
+            LinkTest::Redirect
+        };
         match (follow_symlinks, mode) {
-            (true, mode) => Self::for_mode(mode, operand),
+            (true, mode) => Self::for_mode(mode, operand, walk_test),
             (false, SymlinkMode::Error) => Self::Decide {
                 root: crate::local_path::absolute_path(Path::new(""), operand),
                 mode,
                 skip_kept: true,
+                walk_test,
             },
-            (false, _) => Self::for_mode(SymlinkMode::Skip, operand),
+            (false, _) => Self::for_mode(SymlinkMode::Skip, operand, walk_test),
         }
     }
-    fn for_mode(mode: SymlinkMode, operand: &Path) -> Self {
+    fn for_mode(mode: SymlinkMode, operand: &Path, walk_test: LinkTest) -> Self {
         let root = || crate::local_path::absolute_path(Path::new(""), operand);
         match mode {
             SymlinkMode::Follow => Self::Follow,
-            SymlinkMode::Skip => Self::Skip { root: root() },
+            SymlinkMode::Skip => Self::Skip {
+                root: root(),
+                walk_test,
+            },
             SymlinkMode::FollowFiles | SymlinkMode::WithinRoot | SymlinkMode::Error => {
                 Self::Decide {
                     root: root(),
                     mode,
                     skip_kept: false,
+                    walk_test,
                 }
             }
+        }
+    }
+    /// What a walk counts as a link: symbolic links only (`os.path.islink`)
+    /// by default and under `--no-follow-symlinks` alone, and junctions too
+    /// under a mode `AWS_CLI_FILE_SYMLINKS` opted in to. The same on Unix.
+    pub fn walk_test(&self) -> LinkTest {
+        match self {
+            Self::Follow => LinkTest::Symlink,
+            Self::Skip { walk_test, .. } | Self::Decide { walk_test, .. } => *walk_test,
         }
     }
     /// Whether a walk leaves out a link back to a folder it is inside:
@@ -110,12 +145,13 @@ impl LinkPolicy {
     pub fn drops(&self, path: &Path) -> Result<bool, PolicyViolation> {
         match self {
             Self::Follow => Ok(false),
-            Self::Skip { .. } => Ok(is_symlink(path)),
+            Self::Skip { walk_test, .. } => Ok(is_walk_link(path, *walk_test)),
             Self::Decide {
                 root,
                 mode,
                 skip_kept,
-            } => walk_drops(path, root, *mode, *skip_kept),
+                walk_test,
+            } => walk_drops(path, root, *mode, *skip_kept, *walk_test),
         }
     }
     /// Whether a single upload drops its source, the operand.
@@ -129,12 +165,13 @@ impl LinkPolicy {
     pub fn drops_operand(&self) -> Result<bool, PolicyViolation> {
         match self {
             Self::Follow => Ok(false),
-            Self::Skip { root } => Ok(is_symlink(root)),
+            Self::Skip { root, walk_test } => Ok(is_walk_link(root, *walk_test)),
             Self::Decide {
                 root,
                 mode,
                 skip_kept,
-            } => walk_drops(root, root, *mode, *skip_kept),
+                walk_test,
+            } => walk_drops(root, root, *mode, *skip_kept, *walk_test),
         }
     }
     /// Whether a walk names nothing from its root, a link to a directory.
@@ -149,14 +186,17 @@ impl LinkPolicy {
     pub fn drops_root(&self) -> Result<bool, PolicyViolation> {
         match self {
             Self::Follow => Ok(false),
-            Self::Skip { root } => Ok(is_directory(root) && is_symlink(root)),
+            Self::Skip { root, walk_test } => {
+                Ok(is_directory(root) && is_walk_link(root, *walk_test))
+            }
             Self::Decide {
                 root,
                 mode,
                 skip_kept,
+                walk_test,
             } => Ok(is_directory(root)
-                && is_symlink(root)
-                && walk_drops(root, root, *mode, *skip_kept)?),
+                && is_walk_link(root, *walk_test)
+                && walk_drops(root, root, *mode, *skip_kept, *walk_test)?),
         }
     }
     /// Whether a download to `destination` would follow a link it skips.
@@ -175,7 +215,7 @@ impl LinkPolicy {
     pub fn skips_download(&self, destination: &Path) -> Result<bool, PolicyViolation> {
         let root = match self {
             Self::Follow => return Ok(false),
-            Self::Skip { root } | Self::Decide { root, .. } => root,
+            Self::Skip { root, .. } | Self::Decide { root, .. } => root,
         };
         if self.download_skips_link(root)? {
             return Ok(true);
@@ -233,6 +273,7 @@ impl LinkPolicy {
                 root,
                 mode,
                 skip_kept,
+                ..
             } => {
                 let query = query(*mode, LinkTest::Redirect, None);
                 decides_to_drop(path, root, query, *skip_kept)
@@ -249,9 +290,10 @@ fn walk_drops(
     root: &Path,
     mode: SymlinkMode,
     skip_kept: bool,
+    walk_test: LinkTest,
 ) -> Result<bool, PolicyViolation> {
     let listed = crate::local_path::dir_name(path);
-    let query = query(mode, LinkTest::Symlink, Some(listed));
+    let query = query(mode, walk_test, Some(listed));
     decides_to_drop(path, root, query, skip_kept)
 }
 
@@ -279,12 +321,12 @@ fn decides_to_drop(
     Ok(dropped || (skip_kept && fs.is_link(path, test)))
 }
 
-/// Whether `path` is a symbolic link, as `os.path.islink` decides.
+/// Whether a walk counts `path` as a link under `test`: `os.path.islink`
+/// for [`LinkTest::Symlink`], where on Windows a junction is no link.
 ///
-/// A path that cannot be examined is none. On Windows only a symbolic
-/// link's reparse tag counts, so a junction is no link.
-fn is_symlink(path: &Path) -> bool {
-    localfs::invocation().is_link(path, LinkTest::Symlink)
+/// A path that cannot be examined is none.
+fn is_walk_link(path: &Path, test: LinkTest) -> bool {
+    localfs::invocation().is_link(path, test)
 }
 
 /// Whether `path` redirects elsewhere, as s3handler's `is_link` decides.

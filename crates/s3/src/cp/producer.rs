@@ -347,7 +347,7 @@ impl<L: Fn(&Path) -> io::Result<ReadDir>> Walk<'_, L> {
         ancestors
             .iter()
             .any(|frame| frame.real.as_deref() == Some(real.as_path()))
-            && localfs::invocation().is_link(path, localfs::LinkTest::Symlink)
+            && localfs::invocation().is_link(path, self.request.links.walk_test())
     }
 
     fn skip(&self, path: &Path, skip: SourceSkip) -> Result<(), String> {
