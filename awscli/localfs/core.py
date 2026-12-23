@@ -1944,7 +1944,15 @@ class Traversal:
         if not is_link:
             try:
                 st = de.stat(follow_symlinks=False)
-            except OSError:
+            except OSError as e:
+                if not is_dir:
+                    # A file that vanished since the listing fails the
+                    # walk, as reading it would have in v2, rather than
+                    # being dropped.
+                    raise
+                # os.walk passes a folder it can't list to onerror.
+                if self._onerror is not None:
+                    self._onerror(e)
                 return None
             if stat.S_ISLNK(st.st_mode):
                 # Swapped for a link since the listing was read.

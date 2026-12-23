@@ -16,6 +16,7 @@ Each test plays the writer at a fixed point (a walk hook, or between
 the walk and the read), so the race is deterministic.
 """
 
+import contextlib
 import io
 import os
 import shutil
@@ -269,3 +270,40 @@ class TestFolderReplacedByFolder:
         root, _ = tree
         got = self._walk(_fs(SymlinkMode.FOLLOW), root)
         assert (os.path.join('sub', 'x.txt'), 'new') in got
+
+
+@pytest.mark.parametrize('mode', STRICT)
+class TestVanishedEntries:
+    def _vanish_after_listing(self, monkeypatch, path):
+        real_scandir = os.scandir
+        done = []
+
+        def scandir(target):
+            if done:
+                return real_scandir(target)
+            done.append(True)
+            with real_scandir(target) as it:
+                listing = list(it)
+            if os.path.exists(str(path)):
+                if path.is_dir():
+                    shutil.rmtree(str(path))
+                else:
+                    path.unlink()
+            return contextlib.nullcontext(iter(listing))
+
+        monkeypatch.setattr(core.os, 'scandir', scandir)
+
+    def test_vanished_file_fails_the_walk(self, tree, mode, monkeypatch):
+        root, _ = tree
+        self._vanish_after_listing(monkeypatch, root / 'a.txt')
+        with pytest.raises(FileNotFoundError):
+            list(_fs(mode).walk(str(root)))
+
+    def test_vanished_folder_goes_to_onerror(self, tree, mode, monkeypatch):
+        root, _ = tree
+        self._vanish_after_listing(monkeypatch, root / 'sub')
+        errors = []
+        trav = _fs(mode).traversal(str(root), onerror=errors.append)
+        names = [e.name for e in trav.children(str(root))]
+        assert names == ['a.txt']
+        assert [type(e) for e in errors] == [FileNotFoundError]
