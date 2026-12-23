@@ -14,7 +14,7 @@ const FILE_READ_ATTRIBUTES: u32 = 0x80;
 /// Opens a directory as well as a file.
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 /// Opens a reparse point itself rather than what it redirects to.
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+pub(crate) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 /// `FILE_INFO_BY_HANDLE_CLASS::FileAttributeTagInfo`.
 const FILE_ATTRIBUTE_TAG_INFO: i32 = 9;
@@ -82,8 +82,18 @@ pub(crate) fn reparse_tag(path: &Path) -> Option<u32> {
         }
         Err(_) => return None,
     };
+    handle_reparse_tag(&file).ok().flatten()
+}
+
+/// The reparse tag of the file `file` holds open, or None when it is no
+/// reparse point.
+///
+/// # Errors
+/// The query's.
+pub(crate) fn handle_reparse_tag(file: &std::fs::File) -> std::io::Result<Option<u32>> {
     let mut info = AttributeTagInfo::default();
-    let size = u32::try_from(size_of::<AttributeTagInfo>()).ok()?;
+    let size = u32::try_from(size_of::<AttributeTagInfo>())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     // SAFETY: the handle stays open for the call, which writes at most `size`
     // bytes to `info`, a live `FILE_ATTRIBUTE_TAG_INFO` of that size.
     let queried = unsafe {
@@ -94,8 +104,10 @@ pub(crate) fn reparse_tag(path: &Path) -> Option<u32> {
             size,
         )
     };
-    (queried != 0 && info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-        .then_some(info.reparse_tag)
+    if queried == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0).then_some(info.reparse_tag))
 }
 
 /// The reparse tag the directory listing of `path` reports, CPython's

@@ -2,7 +2,7 @@
 use crate::error::PolicyViolation;
 use crate::fs::LocalFs;
 use crate::path::realpath;
-use crate::platform::{self, ExtraFlags};
+use crate::platform::{self, ExtraFlags, Opened};
 use crate::policy::LinkAtWriteTarget;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -166,7 +166,8 @@ impl LocalFs {
             self.prepare_target(path, link_mode)?;
         }
         self.create_parents_of(path, &options)?;
-        let file = in_place_options(&options, link_mode).open(path)?;
+        let no_follow = link_mode != LinkAtWriteTarget::WriteThrough && !options.exclusive;
+        let file = open_in_place(path, &options, no_follow)?;
         Ok(Writer { file, atomic: None })
     }
     /// A plain handle for an in-place write, for callers that own the write
@@ -191,10 +192,7 @@ impl LocalFs {
     }
     fn refuse_link(&self, path: &Path, mode: LinkAtWriteTarget) -> Result<(), PolicyViolation> {
         if mode == LinkAtWriteTarget::Refuse && self.is_link(path, crate::LinkTest::Symlink) {
-            return Err(PolicyViolation::refused(format!(
-                "Refusing to write to {}: it is a symbolic link.",
-                path.display()
-            )));
+            return Err(link_refusal(path));
         }
         Ok(())
     }
@@ -319,7 +317,49 @@ impl LocalFs {
     }
 }
 
-fn in_place_options(options: &WriteOptions, link_mode: LinkAtWriteTarget) -> OpenOptions {
+fn link_refusal(path: &Path) -> PolicyViolation {
+    PolicyViolation::refused(format!(
+        "Refusing to write to {}: it is a symbolic link.",
+        path.display()
+    ))
+}
+
+/// Opens `path` for an in-place write; with `no_follow`, a link at `path`
+/// is never written through.
+///
+/// On Unix `O_NOFOLLOW` fails the open on a link. Windows has no such flag:
+/// the open takes the reparse point itself (`FILE_FLAG_OPEN_REPARSE_POINT`)
+/// and the handle is checked, so a link that appears after the caller's
+/// check is refused rather than followed. The truncation waits for that
+/// check, so a refused open changes nothing. Another kind of reparse point
+/// (a deduplicated or cloud file) is opened again normally, since writing
+/// through its reparse-point handle would bypass its filter driver; a link
+/// swapped in during that second open is the one window left.
+fn open_in_place(path: &Path, options: &WriteOptions, no_follow: bool) -> io::Result<File> {
+    if !no_follow || cfg!(not(windows)) {
+        return in_place_options(options, no_follow).open(path);
+    }
+    let deferred = WriteOptions {
+        truncate: false,
+        ..*options
+    };
+    let file = in_place_options(&deferred, true).open(path)?;
+    match platform::opened(&file)? {
+        Opened::Link => Err(link_refusal(path).into()),
+        Opened::OtherReparsePoint => {
+            drop(file);
+            in_place_options(options, false).open(path)
+        }
+        Opened::File => {
+            if options.truncate && !options.append {
+                file.set_len(0)?;
+            }
+            Ok(file)
+        }
+    }
+}
+
+fn in_place_options(options: &WriteOptions, no_follow: bool) -> OpenOptions {
     let mut open = OpenOptions::new();
     open.read(options.read).write(true);
     if options.append {
@@ -335,7 +375,7 @@ fn in_place_options(options: &WriteOptions, link_mode: LinkAtWriteTarget) -> Ope
         open.mode(mode);
     }
     ExtraFlags {
-        no_follow: link_mode != LinkAtWriteTarget::WriteThrough && !options.exclusive,
+        no_follow,
         ..ExtraFlags::default()
     }
     .apply(&mut open);

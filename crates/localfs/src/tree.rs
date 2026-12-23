@@ -249,6 +249,7 @@ fn create_unique_dir(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
     let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
     for attempt in 0..100u32 {
         let path = parent.join(format!("{prefix}{}", crate::write::unique_suffix(attempt)));
+        #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix sets a mode"))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

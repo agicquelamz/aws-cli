@@ -44,10 +44,59 @@ impl ExtraFlags {
                 options.custom_flags(flags);
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // The non-blocking and controlling-terminal flags have no
+            // Windows meaning. Not following a link opens the reparse point
+            // itself; the caller checks the handle with `opened`.
+            let _ = (self.non_blocking, self.no_ctty);
+            if self.no_follow {
+                options.custom_flags(windows::FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (self, options);
         }
+    }
+}
+
+/// What an open made with [`ExtraFlags::no_follow`] holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opened {
+    /// The file the path names: no link was there.
+    File,
+    /// A symbolic link or junction, opened itself rather than followed.
+    /// Only Windows gets this far: `O_NOFOLLOW` fails the open instead.
+    #[cfg_attr(not(windows), expect(dead_code, reason = "only Windows opens a link"))]
+    Link,
+    /// Another kind of reparse point (deduplicated, cloud or app-execution
+    /// files), opened itself. Its filter driver was bypassed, so the handle
+    /// must not be used for data; the caller opens the path again normally.
+    #[cfg_attr(not(windows), expect(dead_code, reason = "a Windows file kind"))]
+    OtherReparsePoint,
+}
+
+/// What `file`, opened with [`ExtraFlags::no_follow`], holds.
+///
+/// # Errors
+/// The handle query's (Windows).
+pub(crate) fn opened(file: &File) -> io::Result<Opened> {
+    #[cfg(windows)]
+    {
+        Ok(match windows::handle_reparse_tag(file)? {
+            None => Opened::File,
+            Some(windows::IO_REPARSE_TAG_SYMLINK | windows::IO_REPARSE_TAG_MOUNT_POINT) => {
+                Opened::Link
+            }
+            Some(_) => Opened::OtherReparsePoint,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        Ok(Opened::File)
     }
 }
 

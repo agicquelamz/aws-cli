@@ -1,7 +1,7 @@
 //! Opening files for reading.
 use crate::error::PolicyViolation;
 use crate::fs::{LinkQuery, LocalFs};
-use crate::platform::{self, ExtraFlags};
+use crate::platform::{self, ExtraFlags, Opened};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::path::Path;
@@ -62,13 +62,31 @@ impl LocalFs {
         let mut open = OpenOptions::new();
         open.read(true);
         flags.apply(&mut open);
-        let file = open.open(path).map_err(|error| {
+        let mut file = open.open(path).map_err(|error| {
             if !follow && platform::is_no_follow_refusal(&error) {
                 link_refusal(path).into()
             } else {
                 error
             }
         })?;
+        if !follow {
+            // Where the open cannot refuse a link itself (Windows), it opened
+            // the reparse point instead, and the handle says what it is.
+            match platform::opened(&file)? {
+                Opened::File => {}
+                Opened::Link => return Err(link_refusal(path).into()),
+                Opened::OtherReparsePoint => {
+                    let mut again = OpenOptions::new();
+                    again.read(true);
+                    ExtraFlags {
+                        no_follow: false,
+                        ..flags
+                    }
+                    .apply(&mut again);
+                    file = again.open(path)?;
+                }
+            }
+        }
         if checks_special {
             refuse_special(&file, path)?;
             if !options.non_blocking {
