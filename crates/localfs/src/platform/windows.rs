@@ -9,8 +9,18 @@ pub(crate) const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 /// A junction's tag, which s3handler's `is_link` adds.
 pub(crate) const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 
+/// Set in the tag of a reparse point that names another file, a symbolic
+/// link, a junction or one of their kin (`IsReparseTagNameSurrogate`).
+const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+
 /// The right to read a file's attributes, all the query needs.
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const FILE_WRITE_DATA: u32 = 0x2;
+/// `STANDARD_RIGHTS_WRITE | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES |
+/// FILE_WRITE_EA | FILE_APPEND_DATA | SYNCHRONIZE`.
+const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
 /// Opens a directory as well as a file.
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 /// Opens a reparse point itself rather than what it redirects to.
@@ -128,6 +138,28 @@ fn listed_reparse_tag(path: &Path) -> Option<u32> {
     // SAFETY: `find` is the search handle the call just opened.
     unsafe { FindClose(find) };
     (data.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0).then_some(data.reparse_tag)
+}
+
+/// Whether a reparse point with `tag` redirects to another file. A handle
+/// opened without following it is refused on any such tag, not only the
+/// symbolic link's and the junction's.
+pub(crate) fn is_name_surrogate(tag: u32) -> bool {
+    tag & REPARSE_TAG_NAME_SURROGATE != 0
+}
+
+/// The access a write opened without following a link asks for: what
+/// `OpenOptions` would ask for (`GENERIC_WRITE`, or for an append
+/// `FILE_GENERIC_WRITE` without `FILE_WRITE_DATA`, and `GENERIC_READ` when
+/// it also reads), plus `FILE_READ_ATTRIBUTES`, which
+/// [`handle_reparse_tag`] needs and a write-only handle lacks.
+pub(crate) fn no_follow_write_access(read: bool, append: bool) -> u32 {
+    let write = if append {
+        FILE_GENERIC_WRITE & !FILE_WRITE_DATA
+    } else {
+        GENERIC_WRITE
+    };
+    let read = if read { GENERIC_READ } else { 0 };
+    write | read | FILE_READ_ATTRIBUTES
 }
 
 /// Whether `path` is a link as `test` counts them.

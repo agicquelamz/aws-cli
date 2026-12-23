@@ -67,8 +67,9 @@ impl ExtraFlags {
 pub(crate) enum Opened {
     /// The file the path names: no link was there.
     File,
-    /// A symbolic link or junction, opened itself rather than followed.
-    /// Only Windows gets this far: `O_NOFOLLOW` fails the open instead.
+    /// A symbolic link, a junction or another reparse point that names a
+    /// file elsewhere, opened itself rather than followed. Only Windows
+    /// gets this far: `O_NOFOLLOW` fails the open instead.
     #[cfg_attr(not(windows), expect(dead_code, reason = "only Windows opens a link"))]
     Link,
     /// Another kind of reparse point (deduplicated, cloud or app-execution
@@ -76,6 +77,21 @@ pub(crate) enum Opened {
     /// must not be used for data; the caller opens the path again normally.
     #[cfg_attr(not(windows), expect(dead_code, reason = "a Windows file kind"))]
     OtherReparsePoint,
+}
+
+/// Asks, for a write opened with [`ExtraFlags::no_follow`], for the access
+/// [`opened`] needs to read the handle's reparse tag, which a write-only
+/// handle lacks on Windows. `read` and `append` are the open's.
+pub(crate) fn ask_write_access_for_link_check(options: &mut OpenOptions, read: bool, append: bool) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.access_mode(windows::no_follow_write_access(read, append));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (options, read, append);
+    }
 }
 
 /// What `file`, opened with [`ExtraFlags::no_follow`], holds.
@@ -87,9 +103,7 @@ pub(crate) fn opened(file: &File) -> io::Result<Opened> {
     {
         Ok(match windows::handle_reparse_tag(file)? {
             None => Opened::File,
-            Some(windows::IO_REPARSE_TAG_SYMLINK | windows::IO_REPARSE_TAG_MOUNT_POINT) => {
-                Opened::Link
-            }
+            Some(tag) if windows::is_name_surrogate(tag) => Opened::Link,
             Some(_) => Opened::OtherReparsePoint,
         })
     }

@@ -374,6 +374,9 @@ fn in_place_options(options: &WriteOptions, no_follow: bool) -> OpenOptions {
         use std::os::unix::fs::OpenOptionsExt;
         open.mode(mode);
     }
+    if no_follow {
+        platform::ask_write_access_for_link_check(&mut open, options.read, options.append);
+    }
     ExtraFlags {
         no_follow,
         ..ExtraFlags::default()

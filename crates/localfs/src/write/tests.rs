@@ -386,3 +386,85 @@ fn remove_create_dir_and_set_times_return_the_os_errors() -> TestResult {
     assert!(fs.set_times(&missing, 0).is_err());
     Ok(())
 }
+
+/// The accesses an in-place write opens with: write-only, appending, and
+/// reading as well.
+#[cfg(windows)]
+fn in_place_accesses() -> [WriteOptions; 3] {
+    [
+        WriteOptions::default(),
+        WriteOptions {
+            append: true,
+            truncate: false,
+            ..WriteOptions::default()
+        },
+        WriteOptions {
+            read: true,
+            ..WriteOptions::default()
+        },
+    ]
+}
+
+/// A junction at `link` to the folder `target`, which needs no privilege.
+#[cfg(windows)]
+fn junction(link: &Path, target: &Path) -> TestResult {
+    let made = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(link)
+        .arg(target)
+        .output()?;
+    if made.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&made.stderr).into_owned().into())
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_no_follow_open_reads_the_tag_on_every_access() -> TestResult {
+    let scratch = Scratch::new()?;
+    let plain = scratch.file("plain.txt", "old")?;
+    for options in &in_place_accesses() {
+        let mut file = open_in_place(&plain, options, true)?;
+        file.write_all(b"new")?;
+    }
+    // Truncated, appended to, then truncated again.
+    assert_eq!(std::fs::read_to_string(&plain)?, "new");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn a_no_follow_open_refuses_a_link_on_its_handle() -> TestResult {
+    let scratch = Scratch::new()?;
+    let target = scratch.file("target.txt", "kept")?;
+    let folder = scratch.dir("folder")?;
+    // A symbolic link needs privilege or Developer Mode; without either
+    // only the junction is checked.
+    let link = scratch.path("link.txt");
+    let checked = std::os::windows::fs::symlink_file(&target, &link)
+        .is_ok()
+        .then_some(link);
+    if let Some(link) = &checked {
+        for options in &in_place_accesses() {
+            let error = open_in_place(link, options, true)
+                .err()
+                .ok_or("wrote through")?;
+            let refusal = crate::violation(&error).ok_or_else(|| error.to_string())?;
+            assert!(refusal.message().contains("symbolic link"), "{error}");
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&target)?, "kept");
+    // A junction is a folder: the open fails, refused or not, and nothing
+    // is written into the folder it names.
+    let junction_path = scratch.path("junction");
+    junction(&junction_path, &folder)?;
+    for options in &in_place_accesses() {
+        assert!(open_in_place(&junction_path, options, true).is_err());
+    }
+    assert_eq!(std::fs::read_dir(&folder)?.count(), 0);
+    Ok(())
+}
