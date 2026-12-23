@@ -118,8 +118,6 @@ fn pop_parent(parts: &mut Vec<Component<'_>>) {
     }
 }
 
-/// Whether `path` is `root` or lies below it, compared lexically after
-/// case folding where the platform folds case.
 /// Whether `path` resolves inside one of `roots`, by real path. A path or
 /// root [`resolve`] cannot resolve matches nothing.
 pub fn resolves_within<'a>(path: &Path, roots: impl IntoIterator<Item = &'a Path>) -> bool {
@@ -132,6 +130,8 @@ pub fn resolves_within<'a>(path: &Path, roots: impl IntoIterator<Item = &'a Path
         .any(|root| is_within(&real, &root))
 }
 
+/// Whether `path` is `root` or lies below it, compared lexically after
+/// case folding where the platform folds case.
 pub fn is_within(path: &Path, root: &Path) -> bool {
     let path = fold_case(path.as_os_str());
     let root = fold_case(root.as_os_str());
