@@ -1092,8 +1092,8 @@ def cmd_init(args, out, headline=None):
     # edits across re-runs.
     #
     # Not LocalFS.open_write(atomic=True): that one also fsyncs, follows a
-    # link at config_path (this replaces the link), and on Windows falls
-    # back to an in-place copy when the rename is refused.
+    # link at config_path (this replaces the link), and on Windows retries
+    # a refused rename for a second.
     fs = _localfs.localfs()
     try:
         parent = os.path.dirname(config_path)

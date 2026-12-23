@@ -116,12 +116,10 @@ def _rename(src, dst):
 
 # LOCALFS-GAP: LocalFS.open_write(atomic=True) can't stand in here yet. It
 # names the temp file ``.<name>.*.tmp`` (callers choose ``<prefix>*.tmp``),
-# writes through a symlink at ``path`` (this replaces it), falls back to an
-# in-place copy on a Windows PermissionError (this retries for a second,
-# then raises), creates new files with the umask applied (this keeps
-# mkstemp's 0600), and fsyncs. Proposed: open_write(..., atomic=True,
-# temp_prefix=None, temp_suffix='.tmp', link_at_target=None,
-# windows_replace='retry'|'copy', retry_timeout=1.0, fsync=True).
+# writes through a symlink at ``path`` (this replaces it), creates new
+# files with the umask applied (this keeps mkstemp's 0600), and fsyncs.
+# Proposed: open_write(..., atomic=True, temp_prefix=None,
+# temp_suffix='.tmp', link_at_target=None, fsync=True).
 def write_file_atomic(path, content, prefix, mode=None):
     """Replace ``path`` with ``content`` without ever leaving it partial.
 

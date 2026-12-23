@@ -1002,9 +1002,9 @@ def write_json_object(path, doc):
     """Write `doc` to `path` through a temporary file and a rename, so a reader
     never sees half a file. Raises OSError."""
     # Not LocalFS.open_write(atomic=True): that one also fsyncs, keeps an
-    # existing file's mode, follows a link at `path`, and on Windows falls
-    # back to an in-place copy when the rename is refused. This writer
-    # replaces a link, resets the mode, and raises instead.
+    # existing file's mode, follows a link at `path`, and on Windows
+    # retries a refused rename for a second. This writer replaces a link,
+    # resets the mode, and raises at once.
     fs = _localfs.localfs()
     fs.makedirs(path.parent)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")

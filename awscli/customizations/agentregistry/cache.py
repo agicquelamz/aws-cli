@@ -233,9 +233,9 @@ def _write_entry(path, entry, directory=None):
     # LOCALFS-GAP: not open_write(atomic=True, secret=True): the temp file
     # must match _TEMP_NAME ('.tmp-*.json') so stale ones, which can hold a
     # token, are found and removed here and by "sign-out --all"; LocalFS
-    # names it '.<name>.*.tmp'. It also copies in place on a Windows
-    # PermissionError. Proposed: open_write(..., temp_prefix=, temp_suffix=,
-    # windows_replace='raise'|'retry'|'copy').
+    # names it '.<name>.*.tmp'. It also retries a Windows PermissionError
+    # for a second. Proposed: open_write(..., temp_prefix=, temp_suffix=,
+    # windows_replace='raise'|'retry').
     fd, temp = tempfile.mkstemp(dir=directory, prefix='.tmp-', suffix='.json')
     try:
         with os.fdopen(fd, 'w') as f:

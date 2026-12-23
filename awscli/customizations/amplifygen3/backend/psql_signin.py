@@ -168,7 +168,7 @@ def write_service(name, fields, path):
     kept += [f'[{name}]', *(f'{key}={value}' for key, value in fields)]
     # Write through a symlink (a dotfiles repo) and keep the file's mode.
     # Not LocalFS.open_write(atomic=True), which would also fsync and, on
-    # Windows, fall back to an in-place copy when the rename is refused.
+    # Windows, retry a refused rename for a second.
     target = _localfs.write_target(fs, path)
     fs.makedirs(os.path.dirname(target))
     partial = target + '.partial'

@@ -679,10 +679,17 @@ class LocalFS:
     ):
         """Open a file for writing; the write is committed on exit.
 
-        Atomic writes go to a temp file in the same folder that is
-        flushed, fsynced and renamed over the target; on error the temp
-        file is removed and the target is untouched. Non-atomic writes
-        truncate (or append to) the target in place.
+        Atomic writes go to a temp file in the same folder (created
+        0600, then given its final mode on the open handle) that is
+        flushed, fsynced and renamed over the target; on POSIX the folder
+        is then fsynced so the rename survives a crash. On error the temp
+        file is removed and the target is untouched. On Windows, where a
+        file another process has open can't be replaced, the rename is
+        retried for up to a second and then the error is raised; the
+        target is never rewritten in place. A new file's mode is
+        ``0666`` less the umask the process had when this module was
+        imported. Non-atomic writes truncate (or append to) the target in
+        place.
 
         A link at the target is handled per ``link_at_target`` (a
         :class:`LinkAtWriteTarget`), tightened by the policy. Its
@@ -858,8 +865,8 @@ class LocalFS:
             ):
                 final_mode = stat.S_IMODE(os.stat(target).st_mode)
             else:
-                final_mode = create_mode & ~_umask()
-            os.chmod(tmp, final_mode)
+                final_mode = create_mode & ~_UMASK
+            _set_mode(fd, tmp, final_mode)
             f = self._fdopen_write(
                 fd, binary, encoding, errors, newline, False
             )
@@ -868,16 +875,9 @@ class LocalFS:
                 yield f
                 f.flush()
                 os.fsync(f.fileno())
-            try:
-                os.replace(tmp, target)
-            except PermissionError:
-                if not _IS_WINDOWS:
-                    raise
-                # Windows refuses to replace a file another process has
-                # open. Fall back to an in-place copy.
-                shutil.copyfile(tmp, target)
-                os.unlink(tmp)
+            _replace_with_retry(tmp, target)
             tmp = None
+            _fsync_dir(directory)
         finally:
             if fd is not None:
                 os.close(fd)
@@ -1990,10 +1990,77 @@ else:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
-def _umask():
-    mask = os.umask(0)
+def _read_umask():
+    # Linux reports the umask without changing it. Elsewhere it can only
+    # be read by setting it, which is process-wide; this runs once, when
+    # the module is imported, rather than on each write while transfer
+    # threads may be creating files.
+    try:
+        with open('/proc/self/status', 'rb') as f:
+            for line in f:
+                if line.startswith(b'Umask:'):
+                    return int(line.split()[1], 8)
+    except (OSError, ValueError, IndexError):
+        pass
+    mask = os.umask(0o077)
     os.umask(mask)
     return mask
+
+
+_UMASK = _read_umask()
+
+# How long an atomic write retries a Windows rename that fails because
+# another process has the target open.
+_REPLACE_RETRY_TIMEOUT = 1.0
+_REPLACE_RETRY_INTERVAL = 0.05
+
+
+def _set_mode(fd, path, mode):
+    if hasattr(os, 'fchmod'):
+        os.fchmod(fd, mode)
+    else:
+        os.chmod(path, mode)
+
+
+def _replace_with_retry(
+    src,
+    dst,
+    *,
+    retry=_IS_WINDOWS,
+    replace=os.replace,
+    sleep=time.sleep,
+    clock=time.monotonic,
+):
+    # Windows refuses to replace a file another process has open (an
+    # editor, a virus scanner); that usually clears within moments.
+    deadline = clock() + _REPLACE_RETRY_TIMEOUT
+    while True:
+        try:
+            replace(src, dst)
+            return
+        except PermissionError:
+            if not retry or clock() >= deadline:
+                raise
+        sleep(_REPLACE_RETRY_INTERVAL)
+
+
+def _fsync_dir(directory):
+    # Make a rename in ``directory`` durable. Best effort: the rename has
+    # happened, and some file systems can't fsync a folder. Windows can't
+    # open a folder this way and doesn't need it.
+    if _IS_WINDOWS:
+        return
+    try:
+        fd = os.open(directory, os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+    except OSError as e:
+        LOG.debug('Could not open %s to fsync it: %s', directory, e)
+        return
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        LOG.debug('Could not fsync %s: %s', directory, e)
+    finally:
+        os.close(fd)
 
 
 def open_in_memory_text(data):
