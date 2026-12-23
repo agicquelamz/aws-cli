@@ -107,6 +107,18 @@ pub fn glacier_warning(source: &[u8]) -> Vec<u8> {
     ]
     .concat()
 }
+/// The warning for a sync download's `--delete` the link policy keeps:
+/// `display` names the file as its delete line would, and `reason` says
+/// why it stays.
+pub fn kept_delete_warning(display: &Path, reason: &str) -> Vec<u8> {
+    [
+        b"warning: Skipping delete of ".as_slice(),
+        display.as_os_str().as_encoded_bytes(),
+        b". ",
+        reason.as_bytes(),
+    ]
+    .concat()
+}
 pub fn parent_escape_warning(relative: &str) -> String {
     format!("warning: Skipping file {relative}. File references a parent directory.")
 }

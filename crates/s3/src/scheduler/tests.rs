@@ -2362,7 +2362,21 @@ fn a_within_root_delete_never_removes_through_a_linked_folder() {
         f.scheduler.drain();
         assert!(kept.exists(), "{mode:?}");
         assert_eq!((f.stats().skipped, f.stats().succeeded), (1, 0), "{mode:?}");
-        assert!(lock(&f.output.events).is_empty(), "{mode:?}");
+        assert_eq!(f.scheduler.finished().warned, 1, "{mode:?}");
+        let printed: Vec<String> = lock(&f.output.events)
+            .iter()
+            .map(|event| String::from_utf8_lossy(&event.text).into_owned())
+            .collect();
+        let alias = transfer::display_local_path(Path::new("/tmp"), &root.join("alias/f"));
+        assert_eq!(
+            printed,
+            [format!(
+                "warning: Skipping delete of {}. {}\n",
+                alias.display(),
+                "It is reached through a symbolic link to a folder."
+            )],
+            "{mode:?}"
+        );
     }
     // A path through no link is removed, and so is a link named itself,
     // which leaves its target alone.
