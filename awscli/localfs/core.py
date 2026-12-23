@@ -68,6 +68,11 @@ _STRICT_MODES = frozenset(
     {SymlinkMode.SKIP, SymlinkMode.WITHIN_ROOT, SymlinkMode.ERROR}
 )
 
+# extract_zip's default limits.
+DEFAULT_MAX_ENTRIES = 10_000
+DEFAULT_MAX_TOTAL_SIZE = 1024 * 1024 * 1024
+DEFAULT_MAX_RATIO = 1000
+
 
 @dataclasses.dataclass(frozen=True)
 class LocalPath:
@@ -951,24 +956,45 @@ class LocalFS:
             _rmtree(new, ignore_errors=True, clear_readonly=True)
             raise
         old = None
-        if os.path.lexists(path):
-            old = tempfile.mkdtemp(dir=parent, prefix=f'.{base}.old-')
-            os.rmdir(old)
-            os.replace(path, old)
         try:
+            if os.path.lexists(path):
+                old = tempfile.mkdtemp(dir=parent, prefix=f'.{base}.old-')
+                os.rmdir(old)
+                os.replace(path, old)
             os.replace(new, path)
         except BaseException:
-            if old is not None:
-                os.replace(old, path)
+            if old is not None and os.path.lexists(old):
+                try:
+                    os.replace(old, path)
+                except OSError as e:
+                    LOG.warning(
+                        'Could not put %s back; its previous contents '
+                        'are in %s: %s',
+                        path,
+                        old,
+                        e,
+                    )
             _rmtree(new, ignore_errors=True, clear_readonly=True)
             raise
-        if old is not None:
-            if keep_old:
-                ctx.old = old
-            elif os.path.islink(old) or not os.path.isdir(old):
+        if old is None:
+            return
+        if keep_old:
+            ctx.old = old
+            return
+        # The swap succeeded; failing to delete the old contents is not a
+        # failure of the operation.
+        try:
+            if os.path.islink(old) or not os.path.isdir(old):
                 os.unlink(old)
             else:
                 _rmtree(old, ignore_errors=False, clear_readonly=True)
+        except OSError as e:
+            LOG.warning(
+                'Could not remove the previous contents of %s from %s: %s',
+                path,
+                old,
+                e,
+            )
 
     @contextlib.contextmanager
     def lock(
@@ -987,6 +1013,9 @@ class LocalFS:
         folder first. Uses ``fcntl.flock`` on POSIX and
         ``msvcrt.locking`` on Windows, polled so a stuck holder can't
         block forever: ``timeout`` (seconds) raises ``TimeoutError``.
+        Only "held by someone else" is retried; any other locking error
+        (such as ``ENOLCK`` on a network file system) is raised at once,
+        so ``timeout=None`` can't poll forever on it.
         Not reentrant. Processes that don't take the lock aren't
         blocked. Honors read-only, containment and internal roots.
         """
@@ -1160,20 +1189,38 @@ class LocalFS:
         selection; ``path`` may be an :class:`Entry` from
         :meth:`walk`, so a strict-mode walk's files are read with the
         checks of :meth:`open_read`. ``dest`` writes the archive to that path (and keeps
-        it) instead of a temp file. The temp archive is removed on exit,
-        including on failure.
+        it) instead of a temp file: the archive is built in a temp file
+        (0600) beside ``dest`` and renamed over it once complete, so a
+        failure while zipping leaves an existing ``dest`` untouched and
+        removes only the temp file. The temp archive (without ``dest``)
+        is removed on exit, including on failure. An exception raised in
+        the caller's block never removes ``dest``.
         """
         root_path = _fspath(root) if root is not None else None
         if dest is None:
             target = os.path.join(
                 tempfile.gettempdir(), 'data-' + uuid.uuid4().hex + '.zip'
             )
+            write_path = target
             keep = False
         else:
             target = _fspath(dest)
+            self._check_writable(target)
+            self.check_contained(target)
+            # A link at dest is handled as open_write would: written
+            # through under the default policy.
+            target = self._atomic_target(
+                target, self._link_mode(LinkAtWriteTarget.WRITE_THROUGH)
+            )
+            fd, write_path = tempfile.mkstemp(
+                dir=os.path.dirname(target) or '.',
+                prefix='.' + os.path.basename(target) + '.',
+                suffix='.tmp',
+            )
+            os.close(fd)
             keep = True
         try:
-            with self.open_write(target, binary=True) as f:
+            with self.open_write(write_path, binary=True) as f:
                 with contextlib.closing(
                     zipfile.ZipFile(f, 'w', compression)
                 ) as zf:
@@ -1190,12 +1237,15 @@ class LocalFS:
                     )
                     for path, arcname in entries:
                         self._zip_write(zf, path, arcname, layout, single_file)
-            yield target
+            if keep:
+                os.replace(write_path, target)
         except BaseException:
-            if os.path.exists(target):
-                os.remove(target)
+            if os.path.exists(write_path):
+                os.remove(write_path)
             raise
-        else:
+        try:
+            yield target
+        finally:
             if not keep and os.path.exists(target):
                 os.remove(target)
 
@@ -1233,17 +1283,24 @@ class LocalFS:
         dest,
         *,
         members=None,
-        max_entries=None,
-        max_total_size=None,
-        max_ratio=None,
+        max_entries=DEFAULT_MAX_ENTRIES,
+        max_total_size=DEFAULT_MAX_TOTAL_SIZE,
+        max_ratio=DEFAULT_MAX_RATIO,
     ):
         """Extract ``archive`` into ``dest``; return the files written.
 
         ``archive`` is a path or a seekable binary file object (for an
         in-memory archive). Rejects absolute paths, ``..`` components,
-        drive letters and symlink entries, and refuses to write through
-        an existing link under ``dest``. Optional limits guard against
-        archive bombs: ``max_entries`` (number of entries),
+        drive letters, symlink entries, duplicate names (including names
+        that differ only in case), and names Windows reserves (``CON``,
+        ``NUL``, ``COM1``, ..., with any extension, and names ending in a
+        dot or a space), and refuses to write through an existing link
+        under ``dest``. A file is opened with ``O_NOFOLLOW``, so a link
+        created at its path after these checks is refused rather than
+        truncated and written through.
+
+        Limits guard against archive bombs, with safe defaults (pass
+        ``None`` to lift one): ``max_entries`` (number of entries),
         ``max_total_size`` (sum of uncompressed sizes, also enforced on
         the bytes actually written) and ``max_ratio`` (uncompressed /
         compressed size of any one entry). Nothing is written if any
@@ -1283,6 +1340,7 @@ class LocalFS:
                             f'ratio above {max_ratio}.'
                         )
             planned = []
+            seen = set()
             for info in infos:
                 name = info.filename
                 mode = info.external_attr >> 16
@@ -1292,6 +1350,20 @@ class LocalFS:
                     )
                 normalized = name.replace('\\', '/')
                 parts = [p for p in normalized.split('/') if p]
+                key = '/'.join(p for p in parts if p != '.').casefold()
+                if key in seen:
+                    raise PolicyViolation(
+                        f'Archive entry {name} appears more than once.'
+                    )
+                seen.add(key)
+                reserved = next(
+                    (p for p in parts if _is_windows_reserved(p)), None
+                )
+                if reserved is not None:
+                    raise PolicyViolation(
+                        f'Archive entry {name} uses the name {reserved}, '
+                        'which Windows reserves.'
+                    )
                 if (
                     normalized.startswith('/')
                     or (parts and ':' in parts[0])
@@ -1321,7 +1393,12 @@ class LocalFS:
                     os.makedirs(out, exist_ok=True)
                     continue
                 os.makedirs(os.path.dirname(out), exist_ok=True)
-                with zf.open(info) as src, self.open_write(out) as dst:
+                with (
+                    zf.open(info) as src,
+                    self.open_write(
+                        out, link_at_target=LinkAtWriteTarget.REFUSE
+                    ) as dst,
+                ):
                     _copy_limited(src, dst, budget)
                 written.append(out)
             return written
@@ -1867,6 +1944,25 @@ def _copy_limited(src, dst, budget, chunk=1024 * 64):
         dst.write(data)
 
 
+_WINDOWS_RESERVED = frozenset(
+    ['CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$']
+    + [
+        f'{p}{n}'
+        for p in ('COM', 'LPT')
+        for n in '123456789\u00b9\u00b2\u00b3'
+    ]
+)
+
+
+def _is_windows_reserved(name):
+    # A device name with any extension (CON, con.txt, 'CON .txt') or a
+    # name Windows would silently change (a trailing dot or space).
+    if name.endswith(('.', ' ')):
+        return name not in ('.', '..')
+    stem = name.split('.', 1)[0].rstrip(' ')
+    return stem.upper() in _WINDOWS_RESERVED
+
+
 def _join_rel(rel_dir, name):
     return f'{rel_dir}/{name}' if rel_dir else name
 
@@ -1961,6 +2057,19 @@ def _dont_follow_symlinks(func, path, *args):
         func(path, *args)
 
 
+# Errors that mean "another holder has the lock"; anything else is a
+# real failure (msvcrt.locking reports a held lock as EACCES or
+# EDEADLOCK, flock as EWOULDBLOCK).
+_LOCK_BUSY = frozenset(
+    e
+    for e in (
+        errno.EAGAIN,
+        errno.EACCES,
+        getattr(errno, 'EWOULDBLOCK', errno.EAGAIN),
+        getattr(errno, 'EDEADLOCK', errno.EAGAIN),
+    )
+)
+
 if _IS_WINDOWS:
     import msvcrt
 
@@ -1968,8 +2077,10 @@ if _IS_WINDOWS:
         os.lseek(fd, 0, os.SEEK_SET)
         try:
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return False
+        except OSError as e:
+            if e.errno in _LOCK_BUSY:
+                return False
+            raise
         return True
 
     def _unlock(fd):
@@ -1982,8 +2093,10 @@ else:
     def _try_lock(fd):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return False
+        except OSError as e:
+            if e.errno in _LOCK_BUSY:
+                return False
+            raise
         return True
 
     def _unlock(fd):
