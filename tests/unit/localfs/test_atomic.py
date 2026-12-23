@@ -25,15 +25,21 @@ def _mode(path):
     return stat.S_IMODE(os.stat(str(path)).st_mode)
 
 
+@posix_only
 class TestUmask:
-    def test_read_once_and_matches_the_process(self):
-        mask = os.umask(0o022)
-        os.umask(mask)
-        assert core._UMASK == mask
+    @pytest.fixture
+    def umask_027(self):
+        old = os.umask(0o027)
+        yield
+        os.umask(old)
 
-    @posix_only
+    def test_new_file_gets_the_current_umask(self, tmp_path, umask_027):
+        target = tmp_path / 'new.txt'
+        LocalFS().write_bytes(str(target), b'x', atomic=True)
+        assert _mode(target) == 0o640
+
     def test_write_does_not_touch_the_process_umask(
-        self, tmp_path, monkeypatch
+        self, tmp_path, umask_027, monkeypatch
     ):
         def umask(_):
             raise AssertionError('os.umask called during a write')
@@ -41,7 +47,16 @@ class TestUmask:
         monkeypatch.setattr(core.os, 'umask', umask)
         target = tmp_path / 'new.txt'
         LocalFS().write_bytes(str(target), b'x', atomic=True)
-        assert _mode(target) == 0o666 & ~core._UMASK
+        assert _mode(target) == 0o640
+
+    def test_preserved_mode_is_kept(self, tmp_path, umask_027):
+        target = tmp_path / 'tool'
+        target.write_bytes(b'old')
+        os.chmod(str(target), 0o755)
+        LocalFS().write_bytes(
+            str(target), b'x', atomic=True, preserve_mode=True
+        )
+        assert _mode(target) == 0o755
 
 
 @posix_only

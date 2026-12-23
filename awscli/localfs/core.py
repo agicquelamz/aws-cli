@@ -742,8 +742,8 @@ class LocalFS:
         file another process has open can't be replaced, the rename is
         retried for up to a second and then the error is raised; the
         target is never rewritten in place. A new file's mode is
-        ``0666`` less the umask the process had when this module was
-        imported. Non-atomic writes truncate (or append to) the target in
+        ``0666`` less the process umask, applied by the kernel when the
+        temp file is created. Non-atomic writes truncate (or append to) the target in
         place.
 
         A link at the target is handled per ``link_at_target`` (a
@@ -904,24 +904,27 @@ class LocalFS:
         preserve_mode,
     ):
         directory = os.path.dirname(target) or '.'
-        fd, tmp = tempfile.mkstemp(
-            dir=directory,
-            prefix='.' + os.path.basename(target) + '.',
-            suffix='.tmp',
+        # A fixed mode (explicit, or the existing target's) is set on the
+        # handle of a file created 0600. Otherwise the file is created
+        # with create_mode and the kernel applies the umask, as for any
+        # new file, so the process-wide umask is never read or changed.
+        fixed_mode = None
+        if explicit_mode:
+            fixed_mode = create_mode
+        elif (
+            preserve_mode
+            and os.path.exists(target)
+            and not os.path.islink(target)
+        ):
+            fixed_mode = stat.S_IMODE(os.stat(target).st_mode)
+        fd, tmp = _create_temp_beside(
+            directory,
+            os.path.basename(target),
+            0o600 if fixed_mode is not None else create_mode,
         )
         try:
-            final_mode = None
-            if explicit_mode:
-                final_mode = create_mode
-            elif (
-                preserve_mode
-                and os.path.exists(target)
-                and not os.path.islink(target)
-            ):
-                final_mode = stat.S_IMODE(os.stat(target).st_mode)
-            else:
-                final_mode = create_mode & ~_UMASK
-            _set_mode(fd, tmp, final_mode)
+            if fixed_mode is not None:
+                _set_mode(fd, tmp, fixed_mode)
             f = self._fdopen_write(
                 fd, binary, encoding, errors, newline, False
             )
@@ -2195,24 +2198,27 @@ else:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
-def _read_umask():
-    # Linux reports the umask without changing it. Elsewhere it can only
-    # be read by setting it, which is process-wide; this runs once, when
-    # the module is imported, rather than on each write while transfer
-    # threads may be creating files.
-    try:
-        with open('/proc/self/status', 'rb') as f:
-            for line in f:
-                if line.startswith(b'Umask:'):
-                    return int(line.split()[1], 8)
-    except (OSError, ValueError, IndexError):
-        pass
-    mask = os.umask(0o077)
-    os.umask(mask)
-    return mask
+def _create_temp_beside(directory, name, mode):
+    # tempfile.mkstemp always creates 0600; an atomic write with no fixed
+    # mode needs the mode a plain open() would give.
+    flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | os.O_EXCL
+        | _O_NOFOLLOW
+        | _O_BINARY
+        | _O_CLOEXEC
+    )
+    for _ in range(tempfile.TMP_MAX):
+        path = os.path.join(directory, f'.{name}.{uuid.uuid4().hex[:12]}.tmp')
+        try:
+            return os.open(path, flags, mode), path
+        except FileExistsError:
+            continue
+    raise FileExistsError(
+        errno.EEXIST, 'No usable temporary file name found', directory
+    )
 
-
-_UMASK = _read_umask()
 
 # How long an atomic write retries a Windows rename that fails because
 # another process has the target open.
