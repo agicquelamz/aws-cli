@@ -19,7 +19,11 @@ from typing import Optional
 
 
 class SymlinkMode(enum.Enum):
-    """What a folder walk does when it meets a symbolic link."""
+    """What a folder walk does when it meets a symbolic link.
+
+    The modes are only partly ordered: :meth:`tightens` says when one
+    refuses at least what another refuses.
+    """
 
     FOLLOW = 'follow'
     # os.walk's default: follow links to files, never enter links to
@@ -28,6 +32,54 @@ class SymlinkMode(enum.Enum):
     WITHIN_ROOT = 'within-root'
     SKIP = 'skip'
     ERROR = 'error'
+
+    def tightens(self, than):
+        """Return whether moving from ``than`` to this mode loosens
+        nothing: for every kind of link, this mode follows it only if
+        ``than`` does, and lets the walk go on past it only if ``than``
+        does.
+
+        Following is looser than leaving out, which is looser than
+        failing. ``follow`` is the loosest mode. ``within-root`` is
+        tighter than ``follow``, and both ``skip`` and ``error`` are
+        tighter than it. ``follow-files`` is tighter than ``follow`` and
+        looser than ``skip``. No other pair is ordered: ``skip`` leaves
+        out a link inside the root that ``error`` follows, and ``error``
+        fails on one that ``skip`` only leaves out; ``follow-files``
+        leaves out a link to a folder inside the root that
+        ``within-root`` and ``error`` follow.
+        """
+        return all(a >= b for a, b in zip(_handling(self), _handling(than)))
+
+
+# What a mode does with a link, loosest first.
+_FOLLOW, _LEAVE_OUT, _FAIL = 0, 1, 2
+
+# What each mode does with each kind of link: one inside the root to a
+# file, one inside to a folder, one outside to a file, one outside to a
+# folder, and a broken one.
+_HANDLING = {
+    SymlinkMode.FOLLOW: (_FOLLOW,) * 5,
+    SymlinkMode.FOLLOW_FILES: (
+        _FOLLOW,
+        _LEAVE_OUT,
+        _FOLLOW,
+        _LEAVE_OUT,
+        _FOLLOW,
+    ),
+    SymlinkMode.WITHIN_ROOT: (_FOLLOW, _FOLLOW) + (_LEAVE_OUT,) * 3,
+    SymlinkMode.SKIP: (_LEAVE_OUT,) * 5,
+    SymlinkMode.ERROR: (_FOLLOW, _FOLLOW) + (_FAIL,) * 3,
+}
+
+
+def _handling(*modes):
+    # The handling of every mode in ``modes`` applied together: for each
+    # kind of link, the tightest.
+    return tuple(
+        max(_HANDLING[m][kind] for m in modes if m is not None)
+        for kind in range(5)
+    )
 
 
 class LinkAtWriteTarget(enum.Enum):
@@ -82,14 +134,8 @@ class ArchiveLimitExceeded(PolicyViolation):
 
 
 # Fields a sandbox can fix. Once fixed, ``narrow`` may only tighten them.
+# ``symlinks`` is only partly ordered (SymlinkMode.tightens).
 _TIGHTENING_ORDER = {
-    'symlinks': [
-        SymlinkMode.FOLLOW,
-        SymlinkMode.FOLLOW_FILES,
-        SymlinkMode.WITHIN_ROOT,
-        SymlinkMode.SKIP,
-        SymlinkMode.ERROR,
-    ],
     'link_at_write_target': [
         LinkAtWriteTarget.WRITE_THROUGH,
         LinkAtWriteTarget.REPLACE,
@@ -111,10 +157,18 @@ class FileSystemPolicy:
     loosen it (:meth:`LocalFS.with_command_args`). For example, with
     ``AWS_CLI_FILE_SYMLINKS=skip``, ``--follow-symlinks`` does not make
     ``s3`` follow links again, while ``--no-follow-symlinks`` under the
-    default policy still means ``skip``.
+    default policy still means ``skip``. Where the flag's mode and the
+    policy's are not ordered (:meth:`SymlinkMode.tightens`), both apply:
+    under ``error``, ``--no-follow-symlinks`` leaves out every link and
+    still fails on one that ``error`` refuses.
     """
 
     symlinks: SymlinkMode = SymlinkMode.FOLLOW
+    # A second mode every link must also pass, set when a flag asks for a
+    # mode not ordered with ``symlinks`` (see stricter_symlink_modes). It
+    # can only leave out more links; ``symlinks`` is the one that fails.
+    # Narrowing ``symlinks`` alone clears it.
+    symlinks_also: Optional[SymlinkMode] = None
     link_at_write_target: LinkAtWriteTarget = LinkAtWriteTarget.WRITE_THROUGH
     root: Optional[str] = None
     allow_special_files: bool = True
@@ -167,8 +221,26 @@ class FileSystemPolicy:
             overrides['internal_roots'] = tuple(
                 os.path.abspath(r) for r in overrides['internal_roots']
             )
+        if 'symlinks' in overrides and 'symlinks_also' not in overrides:
+            overrides['symlinks_also'] = None
+        if 'symlinks' in self.locked and (
+            'symlinks' in overrides or 'symlinks_also' in overrides
+        ):
+            new = (
+                overrides.get('symlinks', self.symlinks),
+                overrides.get('symlinks_also', self.symlinks_also),
+            )
+            current = (self.symlinks, self.symlinks_also)
+            if not all(
+                a >= b for a, b in zip(_handling(*new), _handling(*current))
+            ):
+                raise PolicyViolation(
+                    'File-system policy field "symlinks" is fixed at '
+                    f'{_display_modes(current)} and cannot be changed to '
+                    f'{_display_modes(new)}.'
+                )
         for name, value in overrides.items():
-            if name not in self.locked:
+            if name not in self.locked or name == 'symlinks':
                 continue
             current = getattr(self, name)
             if not _is_tightening(name, current, value):
@@ -186,6 +258,10 @@ class FileSystemPolicy:
 
 def _display(value):
     return getattr(value, 'value', value)
+
+
+def _display_modes(modes):
+    return ' and '.join(m.value for m in modes if m is not None)
 
 
 def _is_tightening(name, current, new):
@@ -221,10 +297,34 @@ def _is_within_real(path, root):
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
-def stricter_symlink_mode(current, requested):
-    """Return whichever of two link modes refuses more links."""
-    order = _TIGHTENING_ORDER['symlinks']
-    return max(current, requested, key=order.index)
+def stricter_symlink_modes(current, requested, current_also=None):
+    """Return ``(symlinks, symlinks_also)`` for ``requested`` applied on
+    top of ``current`` (and ``current_also``) without loosening them.
+
+    A mode that another one tightens (:meth:`SymlinkMode.tightens`) adds
+    nothing and is dropped. Two modes that are not ordered both apply,
+    and ``symlinks`` is the one that can fail or check the root:
+    ``error`` with ``skip`` leaves out every link and fails on the ones
+    ``error`` refuses.
+    """
+    modes = []
+    for mode in (current, current_also, requested):
+        if mode is not None and mode not in modes:
+            modes.append(mode)
+    kept = [
+        m
+        for m in modes
+        if not any(o is not m and o.tightens(m) for o in modes)
+    ]
+    if len(kept) == 1:
+        return kept[0], None
+    # The unordered pairs are skip or follow-files with error, and
+    # follow-files with within-root.
+    first = next(
+        m for m in kept if m in (SymlinkMode.ERROR, SymlinkMode.WITHIN_ROOT)
+    )
+    second = next(m for m in kept if m is not first)
+    return first, second
 
 
 def symlink_mode_from_string(value):

@@ -85,7 +85,7 @@ class TestPolicy:
 
     def test_narrow_cannot_loosen_locked_field(self):
         policy = FileSystemPolicy(
-            symlinks=SymlinkMode.SKIP, locked=frozenset({'symlinks'})
+            symlinks=SymlinkMode.WITHIN_ROOT, locked=frozenset({'symlinks'})
         )
         assert policy.narrow(symlinks=SymlinkMode.ERROR).symlinks is (
             SymlinkMode.ERROR

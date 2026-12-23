@@ -116,8 +116,8 @@ def localfs_for_command(session, parsed_args, report_explicit=True):
     loading, ``file://`` parameters) sees the command's policy: a field
     the command or a sandbox narrowed reaches it.
 
-    The link handling the options choose (``symlinks``,
-    ``junctions_are_links``, ``skip_reporting``) is the exception: it
+    The link handling the options choose (``symlinks`` and
+    ``symlinks_also``, ``junctions_are_links``, ``skip_reporting``) is the exception: it
     applies to the command's folder walks and hand-offs, which is what
     the options mean ("when reading local folders"), and not to the
     files deeper code reads by name. v2's ``--no-follow-symlinks`` never
@@ -129,6 +129,7 @@ def localfs_for_command(session, parsed_args, report_explicit=True):
         policy = dataclasses.replace(
             fs.policy,
             symlinks=base.policy.symlinks,
+            symlinks_also=base.policy.symlinks_also,
             junctions_are_links=base.policy.junctions_are_links,
             skip_reporting=base.policy.skip_reporting,
         )

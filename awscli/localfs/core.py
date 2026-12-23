@@ -44,7 +44,7 @@ from awscli.localfs.policy import (
     PolicyViolation,
     SkipReporting,
     SymlinkMode,
-    stricter_symlink_mode,
+    stricter_symlink_modes,
 )
 from awscli.localfs.roots import in_roots, real_roots
 from awscli.localfs.roots import is_within as _is_within
@@ -261,7 +261,10 @@ class LocalFS:
 
         A flag can only narrow the mode the policy already has (from
         ``AWS_CLI_FILE_SYMLINKS``), never loosen it: with ``skip`` set,
-        ``--follow-symlinks`` keeps ``skip``.
+        ``--follow-symlinks`` keeps ``skip``. A flag whose mode is not
+        ordered with the policy's adds to it (``stricter_symlink_modes``):
+        under ``error``, ``--no-follow-symlinks`` leaves out every link
+        and still fails on one that ``error`` refuses.
         """
         overrides = {}
         mode = getattr(parsed_args, 'symlinks', None)
@@ -275,8 +278,13 @@ class LocalFS:
         elif follow is True:
             overrides['symlinks'] = SymlinkMode.FOLLOW
         if 'symlinks' in overrides:
-            overrides['symlinks'] = stricter_symlink_mode(
-                self.policy.symlinks, overrides['symlinks']
+            (
+                overrides['symlinks'],
+                overrides['symlinks_also'],
+            ) = stricter_symlink_modes(
+                self.policy.symlinks,
+                overrides['symlinks'],
+                self.policy.symlinks_also,
             )
         if (
             report_explicit
@@ -441,8 +449,18 @@ class LocalFS:
             return 'symbolic link loop', SkipKind.LOOP
         return reason, kind
 
-    def _mode_decision(self, path, root, mode):
-        mode = mode or self.policy.symlinks
+    def _mode_decision(self, path, root, mode, also=None):
+        if mode is None:
+            mode = self.policy.symlinks
+            also = self.policy.symlinks_also
+        reason, kind = self._one_mode_decision(path, root, mode)
+        if reason is None and also is not None:
+            # A second mode (see FileSystemPolicy.symlinks_also) can only
+            # leave out more; ``mode`` is the one that fails.
+            reason, kind = self._one_mode_decision(path, root, also)
+        return reason, kind
+
+    def _one_mode_decision(self, path, root, mode):
         if mode is SymlinkMode.FOLLOW:
             return None, None
         if mode is SymlinkMode.FOLLOW_FILES:
@@ -1073,8 +1091,10 @@ class LocalFS:
         through another link.
         """
         enter_dir_links = True
+        also = None
         if mode is None:
             mode = self.policy.symlinks
+            also = self.policy.symlinks_also
             if default_mode is SymlinkMode.FOLLOW_FILES:
                 # The command never entered folder links; a stricter
                 # policy decides the links it does see, but can't make
@@ -1086,6 +1106,7 @@ class LocalFS:
             self,
             _fspath(root),
             mode=mode,
+            also=also,
             report=report,
             detect_loops=detect_loops,
             onerror=onerror,
@@ -1621,6 +1642,7 @@ class Traversal:
         root,
         *,
         mode,
+        also=None,
         report=None,
         detect_loops=None,
         onerror=None,
@@ -1630,6 +1652,7 @@ class Traversal:
         self.enter_dir_links = enter_dir_links
         self.root = root
         self.mode = mode
+        self.also = also
         self.report = report
         if detect_loops is None:
             detect_loops = mode is not SymlinkMode.FOLLOW
@@ -1803,7 +1826,9 @@ class Traversal:
             if is_link and not follow_all:
                 # Non-links are always kept, and follow mode keeps every
                 # link, so only links outside follow mode need a decision.
-                reason, kind = fs._mode_decision(full, self.root, self.mode)
+                reason, kind = fs._mode_decision(
+                    full, self.root, self.mode, self.also
+                )
             if (
                 reason is None
                 and is_dir
