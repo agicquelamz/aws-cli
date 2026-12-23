@@ -234,6 +234,32 @@ fn an_atomic_write_keeps_the_mode_and_replaces_a_link_unless_asked_to_write_thro
 
 #[cfg(unix)]
 #[test]
+fn an_atomic_write_through_a_chain_it_cannot_resolve_fails() -> TestResult {
+    let scratch = Scratch::new()?;
+    let mut target = scratch.file("target", "t")?;
+    for hop in (0..45).rev() {
+        target = scratch.link(&format!("link{hop}"), &target)?;
+    }
+    let through = WriteOptions {
+        atomic: Some(true),
+        link_at_target: Some(LinkAtWriteTarget::WriteThrough),
+        ..WriteOptions::default()
+    };
+    let error = write(&LocalFs::default(), &target, through, "new")
+        .err()
+        .ok_or("wrote")?;
+    assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
+    // No link along the chain was replaced.
+    for hop in 0..45 {
+        let link = scratch.path(&format!("link{hop}"));
+        assert!(std::fs::symlink_metadata(&link)?.is_symlink(), "link{hop}");
+    }
+    assert_eq!(std::fs::read_to_string(scratch.path("target"))?, "t");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn an_atomic_write_of_a_new_file_gets_the_mode_a_created_file_gets() -> TestResult {
     let scratch = Scratch::new()?;
     let created = scratch.path("created");

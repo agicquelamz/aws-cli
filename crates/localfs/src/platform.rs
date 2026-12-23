@@ -114,6 +114,24 @@ pub(crate) fn opened(file: &File) -> io::Result<Opened> {
     }
 }
 
+/// The OS's error for a path whose links cannot all be followed: `ELOOP`,
+/// or Windows' `ERROR_CANT_RESOLVE_FILENAME`.
+pub(crate) fn too_many_links() -> io::Error {
+    #[cfg(unix)]
+    {
+        io::Error::from_raw_os_error(libc::ELOOP)
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
+        io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        io::Error::other("too many levels of symbolic links")
+    }
+}
+
 /// Whether `error` is the open's refusal of a link under `O_NOFOLLOW`.
 pub(crate) fn is_no_follow_refusal(error: &io::Error) -> bool {
     #[cfg(unix)]

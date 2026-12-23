@@ -1,7 +1,7 @@
 //! Writing, renaming, creating and deleting.
 use crate::error::PolicyViolation;
 use crate::fs::LocalFs;
-use crate::path::realpath;
+use crate::path::resolve;
 use crate::platform::{self, ExtraFlags, Opened};
 use crate::policy::LinkAtWriteTarget;
 use std::fs::{File, OpenOptions};
@@ -205,10 +205,15 @@ impl LocalFs {
     }
     /// The path the temp file is renamed over: the link itself for
     /// `Replace`, its target for `WriteThrough`.
+    ///
+    /// # Errors
+    /// The OS's error for too many links (`ELOOP`) for a link whose chain
+    /// cannot be resolved, as an open through it fails, rather than
+    /// replacing the link the resolution stopped at.
     fn atomic_target(&self, path: &Path, mode: LinkAtWriteTarget) -> io::Result<PathBuf> {
         self.refuse_link(path, mode)?;
         if mode == LinkAtWriteTarget::WriteThrough && self.is_link(path, crate::LinkTest::Symlink) {
-            return Ok(realpath(path));
+            return resolve(path).ok_or_else(platform::too_many_links);
         }
         Ok(path.to_path_buf())
     }
