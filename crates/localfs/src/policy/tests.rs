@@ -138,6 +138,42 @@ fn locked_roots_only_narrow_inside_themselves() -> TestResult {
 }
 
 #[test]
+fn a_locked_root_refuses_a_link_inside_it_that_leads_out() -> TestResult {
+    let scratch = crate::testing::Scratch::new()?;
+    let root = scratch.dir("root")?;
+    let inside = scratch.dir("root/inside")?;
+    let up = scratch.link("root/up", Path::new("/"))?;
+    let lock = |field| {
+        FileSystemPolicy::default().narrow(Overrides {
+            root: Some(Some(root.clone())),
+            allowed_roots: Some(vec![root.clone()]),
+            lock: vec![field],
+            ..Overrides::default()
+        })
+    };
+    let rooted = lock(Field::Root)?;
+    let narrow_root = |path: &Path| {
+        rooted.narrow(Overrides {
+            root: Some(Some(path.to_path_buf())),
+            ..Overrides::default()
+        })
+    };
+    assert!(narrow_root(&inside).is_ok());
+    assert!(narrow_root(&up).is_err());
+    assert!(narrow_root(&up.join("tmp")).is_err());
+    let allowed = lock(Field::AllowedRoots)?;
+    let narrow_allowed = |paths: Vec<PathBuf>| {
+        allowed.narrow(Overrides {
+            allowed_roots: Some(paths),
+            ..Overrides::default()
+        })
+    };
+    assert!(narrow_allowed(vec![inside.clone()]).is_ok());
+    assert!(narrow_allowed(vec![inside, up]).is_err());
+    Ok(())
+}
+
+#[test]
 fn path_kinds_know_their_direction() {
     assert!(PathKind::InputFile.is_input() && PathKind::InputAny.is_input());
     assert!(!PathKind::OutputFile.is_input() && !PathKind::OutputDir.is_input());

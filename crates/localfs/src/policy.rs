@@ -1,6 +1,6 @@
 //! The file-system policy for one CLI invocation.
 use crate::error::PolicyViolation;
-use crate::path::{absolute, is_within};
+use crate::path::{absolute, is_within, realpath};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -358,24 +358,34 @@ impl FileSystemPolicy {
         Ok(())
     }
 
+    /// Whether `new` keeps the root inside the current one.
+    ///
+    /// Containment compares real paths, so this does too: a new root that
+    /// is a link inside the current one, to `/` say, would otherwise pass
+    /// a lexical check and widen containment to everything it reaches.
     fn root_tightens(&self, new: &Option<PathBuf>) -> bool {
         match (&self.root, new) {
             (None, _) => true,
             (Some(_), None) => false,
-            (Some(current), Some(new)) => is_within(&absolute(new), current),
+            (Some(current), Some(new)) => is_within(&realpath(new), &realpath(current)),
         }
     }
 
+    /// Whether every one of `new` lies inside a current allowed root, by
+    /// real path as [`FileSystemPolicy::root_tightens`] compares.
     fn roots_tighten(&self, new: &[PathBuf]) -> bool {
         if self.allowed_roots.is_empty() {
             return true;
         }
+        let current: Vec<PathBuf> = self
+            .allowed_roots
+            .iter()
+            .map(|root| realpath(root))
+            .collect();
         !new.is_empty()
             && new.iter().all(|root| {
-                let root = absolute(root);
-                self.allowed_roots
-                    .iter()
-                    .any(|current| is_within(&root, current))
+                let root = realpath(root);
+                current.iter().any(|current| is_within(&root, current))
             })
     }
 }
