@@ -295,6 +295,10 @@ class LocalFS:
             overrides['skip_reporting'] = SkipReporting.WARN
         return self.with_policy(**overrides)
 
+    def _warn(self, message):
+        # A warning shown whatever the skip reporting.
+        (self._stderr or sys.stderr).write(message + '\n')
+
     def emit(self, report, stream=None):
         """Print ``report`` to stderr unless skip reporting is silent."""
         if not report or self.policy.skip_reporting is SkipReporting.SILENT:
@@ -1790,37 +1794,50 @@ class Traversal:
         try:
             fd = os.open(dirpath, flags)
         except OSError as e:
-            if not followed and e.errno in (errno.ELOOP, errno.ENOTDIR):
-                self._changed(dirpath)
+            if not followed and e.errno == errno.ELOOP:
+                self._changed(dirpath, 'changed to a link')
+            elif not followed and e.errno == errno.ENOTDIR:
+                self._changed(
+                    dirpath, 'changed to a file', kind=SkipKind.OTHER
+                )
             elif self._onerror is not None:
                 self._onerror(e)
             return None
         try:
             st = os.fstat(fd)
             expected = self._dir_ident.get(dirpath)
-            changed = expected is not None and expected != (
-                st.st_dev,
-                st.st_ino,
-            )
-            if not changed and dirpath in self._followed:
+            if expected is not None and expected != (st.st_dev, st.st_ino):
+                # Opened with O_NOFOLLOW, so this is a real folder that
+                # replaced the listed one (``dist.new`` renamed over
+                # ``dist``), not a link: walk it, as os.walk would, and
+                # say so whatever the skip reporting.
+                reason = 'was replaced by another folder after its parent was listed'
+                if self.mode is SymlinkMode.ERROR:
+                    raise PolicyViolation(f'{dirpath} {reason}.')
+                self.fs._warn(
+                    f'warning: {dirpath} {reason}; walking the new folder.'
+                )
+            elif dirpath in self._followed:
                 try:
                     _check_open_within(dirpath, st, self.root)
                 except PolicyViolation:
-                    changed = True
+                    os.close(fd)
+                    self._changed(
+                        dirpath,
+                        f'changed to a link outside {self.root}',
+                        kind=SkipKind.OUTSIDE_ROOT,
+                    )
+                    return None
         except BaseException:
             os.close(fd)
             raise
-        if changed:
-            os.close(fd)
-            self._changed(dirpath)
-            return None
         return fd
 
-    def _changed(self, path):
-        reason = 'changed to a link after the folder was listed'
+    def _changed(self, path, what, kind=SkipKind.LINK):
+        reason = f'{what} after the folder was listed'
         if self.mode is SymlinkMode.ERROR:
             raise PolicyViolation(f'{path} {reason}.')
-        self._skip(path, reason, SkipKind.LINK)
+        self._skip(path, reason, kind)
 
     def _children(
         self,
@@ -1931,7 +1948,7 @@ class Traversal:
                 return None
             if stat.S_ISLNK(st.st_mode):
                 # Swapped for a link since the listing was read.
-                self._changed(full)
+                self._changed(full, 'changed to a link')
                 return None
             ident = (st.st_dev, st.st_ino)
             if is_dir:

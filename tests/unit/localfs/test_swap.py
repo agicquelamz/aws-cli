@@ -16,6 +16,7 @@ Each test plays the writer at a fixed point (a walk hook, or between
 the walk and the read), so the race is deterministic.
 """
 
+import io
 import os
 import shutil
 import zipfile
@@ -215,3 +216,56 @@ class TestFastPath:
         root, _ = tree
         walk = LocalFS().walk(str(root), default_mode=SymlinkMode.FOLLOW_FILES)
         assert all(type(e) is core.Entry for e in walk)  # noqa: E721
+
+
+def _rename_swap(path):
+    # A build tool writing dist.new and renaming it over dist.
+    new = path.with_name(path.name + '.new')
+    new.mkdir()
+    (new / 'x.txt').write_text('new')
+    shutil.rmtree(str(path))
+    os.rename(str(new), str(path))
+
+
+class TestFolderReplacedByFolder:
+    def _walk(self, fs, root, report=None):
+        # The parent is listed, then sub is replaced before the walk
+        # descends into it.
+        trav = fs.traversal(str(root), report=report)
+        got = []
+        for entry in trav.children(str(root)):
+            if entry.is_dir:
+                _rename_swap(root / 'sub')
+                got.extend(
+                    (e.relative_path, fs.read_text(e))
+                    for e in trav.children(entry.path)
+                )
+            else:
+                got.append((entry.relative_path, fs.read_text(entry)))
+        return sorted(got)
+
+    @pytest.mark.parametrize(
+        'mode', [SymlinkMode.SKIP, SymlinkMode.WITHIN_ROOT]
+    )
+    def test_new_folder_is_walked_and_reported(self, tree, mode):
+        root, _ = tree
+        stderr = io.StringIO()
+        fs = LocalFS(FileSystemPolicy(symlinks=mode), stderr=stderr)
+        report = SkipReport()
+        got = self._walk(fs, root, report)
+        assert got == [('a.txt', 'a'), (os.path.join('sub', 'x.txt'), 'new')]
+        assert not report
+        # Reported even though skip reporting is silent.
+        assert 'was replaced by another folder' in stderr.getvalue()
+
+    def test_error_mode_names_the_replacement(self, tree):
+        root, _ = tree
+        with pytest.raises(
+            PolicyViolation, match='replaced by another folder'
+        ):
+            self._walk(_fs(SymlinkMode.ERROR), root)
+
+    def test_follow_mode_walks_the_new_folder(self, tree):
+        root, _ = tree
+        got = self._walk(_fs(SymlinkMode.FOLLOW), root)
+        assert (os.path.join('sub', 'x.txt'), 'new') in got
