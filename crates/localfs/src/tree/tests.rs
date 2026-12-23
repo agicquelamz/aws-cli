@@ -102,3 +102,23 @@ fn an_uncommitted_replace_leaves_the_target_untouched() -> TestResult {
     assert!(kept.join("old.txt").exists());
     Ok(())
 }
+
+#[test]
+fn a_failed_swap_names_the_old_folder_when_it_cannot_be_put_back() {
+    let target = Path::new("/data/site");
+    let old = Path::new("/data/.site.old-1234");
+    let failed = || io::Error::from(io::ErrorKind::PermissionDenied);
+    let restored = swap_failure(failed(), Ok(()), target, old);
+    assert_eq!(restored.kind(), io::ErrorKind::PermissionDenied);
+    assert!(!restored.to_string().contains("old folder"));
+    let stranded = swap_failure(
+        failed(),
+        Err(io::Error::from(io::ErrorKind::NotFound)),
+        target,
+        old,
+    );
+    assert_eq!(stranded.kind(), io::ErrorKind::PermissionDenied);
+    let message = stranded.to_string();
+    assert!(message.contains("/data/site"), "{message}");
+    assert!(message.contains("/data/.site.old-1234"), "{message}");
+}

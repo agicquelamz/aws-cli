@@ -55,15 +55,18 @@ impl DirSwap {
     ///
     /// # Errors
     /// A rename's (the old folder is put back) or the old folder's deletion.
+    /// When putting the old folder back fails too, the error says so and
+    /// names where the old folder is, since the target is then missing.
     pub fn commit(mut self, keep_old: bool) -> io::Result<Option<PathBuf>> {
         self.open = false;
         let old = self.move_old_aside()?;
         if let Err(error) = std::fs::rename(&self.new, &self.target) {
-            if let Some(old) = &old {
-                let _ = std::fs::rename(old, &self.target);
-            }
             let _ = remove_all(&self.new, true);
-            return Err(error);
+            let Some(old) = old else {
+                return Err(error);
+            };
+            let restored = std::fs::rename(&old, &self.target);
+            return Err(swap_failure(error, restored, &self.target, &old));
         }
         match old {
             Some(old) if keep_old => Ok(Some(old)),
@@ -146,6 +149,29 @@ impl LocalFs {
             base,
             open: true,
         })
+    }
+}
+
+/// The error of a swap whose rename failed: the rename's, or, when putting
+/// the old folder back failed too (`restored`), one that says so and names
+/// where the old folder is, since nothing is at `target` then.
+fn swap_failure(
+    error: io::Error,
+    restored: io::Result<()>,
+    target: &Path,
+    old: &Path,
+) -> io::Error {
+    match restored {
+        Ok(()) => error,
+        Err(restore) => io::Error::new(
+            error.kind(),
+            format!(
+                "{error}; putting the old folder back at {} also failed ({restore}), \
+                 so it is still at {}",
+                target.display(),
+                old.display()
+            ),
+        ),
     }
 }
 
