@@ -598,6 +598,36 @@ fn download_through_a_link_it_does_not_follow_is_a_silent_skip() {
     f.submit("dir/key");
     assert_eq!(f.stats().submitted, 1);
 }
+#[cfg(unix)]
+#[test]
+fn a_download_through_a_link_the_error_mode_refuses_ends_the_command() {
+    let directory = std::env::temp_dir().join(format!("s3-refusal-{}", std::process::id()));
+    let root = directory.join("dest");
+    std::fs::create_dir_all(&root).expect("destination");
+    std::os::unix::fs::symlink("/", root.join("escape")).expect("escaping link");
+    let mut f = Fixture::new(true, false);
+    let scheduler = Arc::get_mut(&mut f.scheduler).expect("exclusive fixture");
+    scheduler.cwd = directory.clone();
+    scheduler.request.local_root = root.clone();
+    scheduler.request.links =
+        transfer::LinkPolicy::from_flag_and_mode(true, localfs::SymlinkMode::Error, &root);
+    f.submit("escape/key");
+    f.submit("key");
+    let finished = f.scheduler.finished();
+    let _ = std::fs::remove_dir_all(&directory);
+    assert!(finished.raised);
+    assert_eq!(f.stats().submitted, 0);
+    let printed: Vec<String> = lock(&f.output.events)
+        .iter()
+        .map(|event| String::from_utf8_lossy(&event.text).into_owned())
+        .collect();
+    let escape = root.join("escape").display().to_string();
+    assert_eq!(printed.len(), 1, "{printed:?}");
+    assert!(
+        printed[0].starts_with(&format!("fatal error: {escape} is a symbolic link to /")),
+        "{printed:?}"
+    );
+}
 #[test]
 fn sizes_and_rate_are_counted_only_when_requested() {
     let f = Fixture::new(true, false);

@@ -96,9 +96,9 @@ fn following_skips_nothing() {
     let directory = Directory::new();
     let missing = directory.0.join("missing").join("..").join("a.txt");
     let follow = LinkPolicy::from_flag(true, &directory.0);
-    assert!(!follow.skips_download(&missing));
-    assert!(!follow.drops_root() && !follow.drops_operand());
-    assert!(!follow.drops(&directory.0));
+    assert!(!follow.skips_download(&missing).unwrap());
+    assert!(!follow.drops_root().unwrap() && !follow.drops_operand().unwrap());
+    assert!(!follow.drops(&directory.0).unwrap());
 }
 
 #[test]
@@ -108,11 +108,19 @@ fn a_parent_reference_below_the_root_is_never_followed() {
     let policy = skip(&directory.0);
     for parts in [&["plain", "..", "a.txt"][..], &["missing", "..", "a.txt"]] {
         let destination = parts.iter().fold(directory.0.clone(), |p, c| p.join(c));
-        assert!(policy.skips_download(&destination), "{parts:?}");
+        assert!(policy.skips_download(&destination).unwrap(), "{parts:?}");
     }
-    assert!(!policy.skips_download(&directory.0.join("..")));
-    assert!(!policy.skips_download(&directory.0.join("plain").join("a.txt")));
-    assert!(!policy.skips_download(&directory.0.join("absent").join("a.txt")));
+    assert!(!policy.skips_download(&directory.0.join("..")).unwrap());
+    assert!(
+        !policy
+            .skips_download(&directory.0.join("plain").join("a.txt"))
+            .unwrap()
+    );
+    assert!(
+        !policy
+            .skips_download(&directory.0.join("absent").join("a.txt"))
+            .unwrap()
+    );
 }
 
 #[cfg(unix)]
@@ -129,15 +137,35 @@ fn a_download_skips_a_link_at_or_below_the_root_and_follows_one_above_it() {
     symlink(outside.join("target.txt"), dest.join("link.txt")).unwrap();
     symlink(&dest, directory.0.join("dest-link")).unwrap();
     let policy = skip(&dest);
-    assert!(policy.skips_download(&dest.join("link.txt")));
-    assert!(policy.skips_download(&dest.join("a").join("sub").join("x.txt")));
-    assert!(!policy.skips_download(&dest.join("a").join("b").join("x.txt")));
+    assert!(policy.skips_download(&dest.join("link.txt")).unwrap());
+    assert!(
+        policy
+            .skips_download(&dest.join("a").join("sub").join("x.txt"))
+            .unwrap()
+    );
+    assert!(
+        !policy
+            .skips_download(&dest.join("a").join("b").join("x.txt"))
+            .unwrap()
+    );
     let through = directory.0.join("dest-link").join("x.txt");
-    assert!(!skip(&through).skips_download(&through));
-    assert!(skip(&dest.join("link.txt")).skips_download(&dest.join("link.txt")));
+    assert!(!skip(&through).skips_download(&through).unwrap());
+    assert!(
+        skip(&dest.join("link.txt"))
+            .skips_download(&dest.join("link.txt"))
+            .unwrap()
+    );
     let linked = skip(&directory.0.join("dest-link"));
-    assert!(linked.skips_download(&directory.0.join("elsewhere.txt")));
-    assert!(linked.skips_download(&directory.0.join("dest-link").join("x.txt")));
+    assert!(
+        linked
+            .skips_download(&directory.0.join("elsewhere.txt"))
+            .unwrap()
+    );
+    assert!(
+        linked
+            .skips_download(&directory.0.join("dest-link").join("x.txt"))
+            .unwrap()
+    );
 }
 
 #[cfg(unix)]
@@ -153,34 +181,227 @@ fn a_walk_drops_links_and_a_root_that_links_to_a_directory() {
     symlink(directory.0.join("absent"), directory.0.join("broken")).unwrap();
     let policy = skip(&real);
     for name in ["dir-link", "file-link", "broken"] {
-        assert!(policy.drops(&directory.0.join(name)), "{name}");
+        assert!(policy.drops(&directory.0.join(name)).unwrap(), "{name}");
     }
-    assert!(!policy.drops(&real) && !policy.drops(&directory.0.join("file.txt")));
-    assert!(!policy.drops_root() && !policy.drops_operand());
-    assert!(skip(&directory.0.join("dir-link")).drops_root());
+    assert!(!policy.drops(&real).unwrap() && !policy.drops(&directory.0.join("file.txt")).unwrap());
+    assert!(!policy.drops_root().unwrap() && !policy.drops_operand().unwrap());
+    assert!(skip(&directory.0.join("dir-link")).drops_root().unwrap());
     for name in ["file-link", "broken"] {
         let policy = skip(&directory.0.join(name));
-        assert!(!policy.drops_root() && policy.drops_operand(), "{name}");
+        assert!(
+            !policy.drops_root().unwrap() && policy.drops_operand().unwrap(),
+            "{name}"
+        );
     }
 }
 
 #[test]
-fn only_the_skip_mode_narrows_a_followed_walk() {
+fn the_mode_is_a_ceiling_the_flag_only_narrows() {
     let operand = std::env::temp_dir().join("dest");
-    let skipped = LinkPolicy::from_flag(false, &operand);
+    let root = operand.clone();
+    let expected = |mode| match mode {
+        SymlinkMode::Follow => LinkPolicy::Follow,
+        SymlinkMode::Skip => LinkPolicy::Skip { root: root.clone() },
+        mode => LinkPolicy::Decide {
+            root: root.clone(),
+            mode,
+        },
+    };
     for mode in SymlinkMode::ALL {
-        let expected = if mode == SymlinkMode::Skip {
-            skipped.clone()
-        } else {
-            LinkPolicy::Follow
-        };
+        // The flag binds to true when absent: the mode stands as it is.
         assert_eq!(
             LinkPolicy::from_flag_and_mode(true, mode, &operand),
-            expected
+            expected(mode),
+            "{mode:?}"
         );
+        // `--no-follow-symlinks` narrows to `skip`, and never loosens
+        // `error`, which ranks above it.
         assert_eq!(
             LinkPolicy::from_flag_and_mode(false, mode, &operand),
-            skipped
+            expected(mode.max(SymlinkMode::Skip)),
+            "{mode:?}"
         );
+    }
+}
+
+/// A folder with a file and a folder inside it, an outside file and
+/// folder, and links of every kind from inside it.
+#[cfg(unix)]
+struct Layout {
+    _directory: Directory,
+    root: PathBuf,
+    outside: PathBuf,
+}
+#[cfg(unix)]
+impl Layout {
+    fn new() -> Self {
+        use std::os::unix::fs::symlink;
+        let directory = Directory::new();
+        let root = directory.0.join("root");
+        let outside = directory.0.join("outside");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(outside.join("folder")).unwrap();
+        fs::write(root.join("file.txt"), b"in").unwrap();
+        fs::write(outside.join("secret.txt"), b"out").unwrap();
+        symlink(root.join("file.txt"), root.join("in-file")).unwrap();
+        symlink(root.join("sub"), root.join("in-folder")).unwrap();
+        symlink(outside.join("secret.txt"), root.join("out-file")).unwrap();
+        symlink(outside.join("folder"), root.join("out-folder")).unwrap();
+        symlink(directory.0.join("absent"), root.join("broken")).unwrap();
+        symlink(&root, root.join("sub").join("loop")).unwrap();
+        Self {
+            _directory: directory,
+            root,
+            outside,
+        }
+    }
+    fn policy(&self, mode: SymlinkMode) -> LinkPolicy {
+        LinkPolicy::from_flag_and_mode(true, mode, &self.root)
+    }
+    fn dropped(&self, mode: SymlinkMode) -> Vec<&'static str> {
+        let policy = self.policy(mode);
+        let names = [
+            "file.txt",
+            "sub",
+            "in-file",
+            "in-folder",
+            "out-file",
+            "out-folder",
+            "broken",
+            "sub/loop",
+        ];
+        names
+            .into_iter()
+            .filter(|name| policy.drops(&self.root.join(name)).unwrap())
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn follow_files_never_enters_a_linked_folder() {
+    let layout = Layout::new();
+    let mode = SymlinkMode::FollowFiles;
+    assert_eq!(
+        layout.dropped(mode),
+        ["in-folder", "out-folder", "sub/loop"]
+    );
+    let policy = layout.policy(mode);
+    assert!(!policy.drops_root().unwrap());
+    let linked_root = layout.policy_for(mode, "in-folder");
+    assert!(linked_root.drops_root().unwrap());
+    assert!(!layout.policy_for(mode, "out-file").drops_operand().unwrap());
+    assert!(
+        layout
+            .policy_for(mode, "in-folder")
+            .drops_operand()
+            .unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn within_root_follows_only_the_links_that_stay_inside() {
+    let layout = Layout::new();
+    let mode = SymlinkMode::WithinRoot;
+    assert_eq!(
+        layout.dropped(mode),
+        ["out-file", "out-folder", "broken", "sub/loop"]
+    );
+    // A single upload is judged from itself: a link to a file stays inside
+    // its own root, and only a broken one is left out.
+    assert!(!layout.policy_for(mode, "out-file").drops_operand().unwrap());
+    assert!(layout.policy_for(mode, "broken").drops_operand().unwrap());
+    assert!(!layout.policy_for(mode, "out-folder").drops_root().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn error_fails_on_a_link_that_escapes_or_is_broken() {
+    let layout = Layout::new();
+    let policy = layout.policy(SymlinkMode::Error);
+    for name in ["file.txt", "sub", "in-file", "in-folder"] {
+        assert!(!policy.drops(&layout.root.join(name)).unwrap(), "{name}");
+    }
+    assert!(policy.drops(&layout.root.join("sub/loop")).unwrap());
+    for name in ["out-file", "out-folder", "broken"] {
+        let error = policy.drops(&layout.root.join(name)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with(&layout.root.join(name).display().to_string()),
+            "{error}"
+        );
+        assert!(error.to_string().contains("which is outside"), "{error}");
+    }
+    let operand = layout.policy_for(SymlinkMode::Error, "broken");
+    assert!(operand.drops_operand().is_err());
+    assert!(!policy.drops_root().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn no_follow_symlinks_keeps_error_and_narrows_the_rest_to_skip() {
+    let layout = Layout::new();
+    let narrowed = |mode| LinkPolicy::from_flag_and_mode(false, mode, &layout.root);
+    for mode in [
+        SymlinkMode::Follow,
+        SymlinkMode::FollowFiles,
+        SymlinkMode::WithinRoot,
+        SymlinkMode::Skip,
+    ] {
+        let policy = narrowed(mode);
+        assert!(
+            policy.drops(&layout.root.join("in-file")).unwrap(),
+            "{mode:?}"
+        );
+        assert!(!policy.drops(&layout.root.join("file.txt")).unwrap());
+    }
+    let error = narrowed(SymlinkMode::Error);
+    assert!(error.drops(&layout.root.join("out-file")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_within_root_download_follows_only_the_links_that_stay_inside() {
+    let layout = Layout::new();
+    let within = layout.policy(SymlinkMode::WithinRoot);
+    let skips = |name: &str| within.skips_download(&layout.root.join(name)).unwrap();
+    assert!(!skips("in-folder/x.txt"));
+    assert!(skips("out-folder/x.txt"));
+    assert!(!skips("in-file"));
+    assert!(skips("out-file"));
+    assert!(skips("broken"));
+    assert!(skips("sub/../x.txt"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_follow_files_download_never_goes_through_a_linked_folder() {
+    let layout = Layout::new();
+    let files = layout.policy(SymlinkMode::FollowFiles);
+    let skips = |name: &str| files.skips_download(&layout.root.join(name)).unwrap();
+    assert!(skips("in-folder/x.txt"));
+    assert!(!skips("out-file"));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_error_download_fails_on_a_link_that_escapes() {
+    let layout = Layout::new();
+    let error = layout.policy(SymlinkMode::Error);
+    let skips = |name: &str| error.skips_download(&layout.root.join(name));
+    assert!(!skips("in-folder/x.txt").unwrap());
+    assert!(skips("out-folder/x.txt").is_err());
+    assert!(skips("broken").is_err());
+    // Outside the root nothing is checked.
+    let elsewhere = layout.outside.join("x.txt");
+    assert!(!error.skips_download(&elsewhere).unwrap());
+}
+
+#[cfg(unix)]
+impl Layout {
+    fn policy_for(&self, mode: SymlinkMode, name: &str) -> LinkPolicy {
+        LinkPolicy::from_flag_and_mode(true, mode, &self.root.join(name))
     }
 }

@@ -258,6 +258,11 @@ pub enum ProducerOutcome {
     /// The walk could not go on: the directory or an entry's submission
     /// failed.
     WalkFailed(String),
+    /// The walk met a link `AWS_CLI_FILE_SYMLINKS=error` refuses. The
+    /// refusal was published as the command's fatal error and the transfers
+    /// in flight were canceled, as when upstream's file generator raises;
+    /// nothing more is reported.
+    LinkRefused(String),
     /// The engine could not take an entry the producer named outside the
     /// walk; the command returns the error to the general handler.
     SubmitFailed(String),
@@ -294,6 +299,7 @@ impl ProducerOutcome {
         match self {
             Self::WalkCompleted | Self::ObjectCompleted => true,
             Self::WalkFailed(_)
+            | Self::LinkRefused(_)
             | Self::SubmitFailed(_)
             | Self::HeadFailed(_)
             | Self::HeadCanceled
@@ -339,6 +345,10 @@ pub struct Finished {
     /// instead.
     pub display_failure: Option<super::backstop::SetupError>,
     pub fatal: Option<String>,
+    /// The producer or a download check raised: its exception was published
+    /// as the fatal error and the transfers were canceled
+    /// (`Scheduler::cancel_for_exception`), so the command fails.
+    pub raised: bool,
     pub producer: ProducerOutcome,
     pub canceled: bool,
     pub failed: u64,
@@ -463,7 +473,8 @@ fn finish_transfer_result(
     if let Some(fatal) = &result.fatal {
         return Err(RenderError::Fatal(fatal.clone()));
     }
-    if finish_transfer_result_producer(report, source, request, &result.producer)? {
+    if finish_transfer_result_producer(report, source, request, &result.producer)? || result.raised
+    {
         return Ok(1);
     }
     Ok(if result.failed > 0 {
@@ -518,6 +529,7 @@ fn finish_transfer_result_producer(
             report.fatal(b"'LastModified'".as_slice());
             Ok(true)
         }
+        ProducerOutcome::LinkRefused(_) => Ok(true),
         ProducerOutcome::WalkFailed(error) => {
             report.diagnostic(source_diagnostic("enumerate", source, error));
             Ok(true)

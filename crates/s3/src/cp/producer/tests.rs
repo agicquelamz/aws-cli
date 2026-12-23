@@ -327,6 +327,7 @@ fn walk_in_order(
         scheduler: &scheduler,
         state: &state,
         list,
+        refused: std::cell::Cell::new(false),
     };
     let outcome = walk.run(source);
     scheduler.drain();
@@ -1779,4 +1780,116 @@ fn a_single_upload_of_a_link_it_does_not_follow_names_nothing() {
         );
         assert!(warned(&warnings).is_empty(), "{source:?}");
     }
+}
+
+#[derive(Debug, Default)]
+struct Printed(Mutex<Vec<String>>);
+impl Sink for Printed {
+    fn emit(&self, event: Event) -> Result<(), String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(String::from_utf8_lossy(&event.text).into_owned());
+        Ok(())
+    }
+}
+
+/// Walks `request`'s root under `mode`, as `AWS_CLI_FILE_SYMLINKS` sets it,
+/// and returns the outcome, the keys uploaded and every line printed.
+fn walk_in_mode(
+    request: TransferRequest,
+    mode: localfs::SymlinkMode,
+) -> (ProducerOutcome, Vec<String>, Vec<String>) {
+    let request = TransferRequest {
+        links: transfer::LinkPolicy::from_flag_and_mode(true, mode, &request.local_root),
+        ..request
+    };
+    let operations = Arc::new(Uploads::default());
+    let printed = Arc::new(Printed::default());
+    let scheduler = Scheduler::new(
+        request.clone(),
+        "/work".into(),
+        operations.clone(),
+        printed.clone(),
+    );
+    let source = open_local_root(&request)
+        .expect("walk root")
+        .expect("a walk opens its root");
+    let outcome = produce_walk(&request, &scheduler, source, &interrupt::State::new());
+    scheduler.drain();
+    let take = |lines: &Mutex<Vec<String>>| {
+        std::mem::take(
+            &mut *lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    };
+    let mut keys = take(&operations.0);
+    keys.sort();
+    (outcome, keys, take(&printed.0))
+}
+
+/// A tree with a file, a link to its folder, a link to its file, and a
+/// link to a file outside it.
+#[cfg(unix)]
+fn linked_tree() -> (Directory, PathBuf) {
+    let directory = Directory::new();
+    let tree = directory.0.join("tree");
+    fs::create_dir_all(tree.join("sub")).expect("tree");
+    fs::create_dir_all(directory.0.join("outside")).expect("outside");
+    fs::write(tree.join("sub/file.txt"), b"file").expect("file");
+    fs::write(directory.0.join("outside/secret.txt"), b"secret").expect("secret");
+    std::os::unix::fs::symlink("sub", tree.join("linked")).expect("folder link");
+    std::os::unix::fs::symlink("sub/file.txt", tree.join("file-link")).expect("file link");
+    std::os::unix::fs::symlink("../outside/secret.txt", tree.join("escape")).expect("escape");
+    (directory, tree)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_within_root_walk_follows_only_the_links_that_stay_inside() {
+    let (_directory, tree) = linked_tree();
+    let (outcome, keys, printed) = walk_in_mode(request(&tree), localfs::SymlinkMode::WithinRoot);
+    assert!(matches!(outcome, ProducerOutcome::WalkCompleted));
+    assert_eq!(
+        keys,
+        [
+            "prefix/file-link",
+            "prefix/linked/file.txt",
+            "prefix/sub/file.txt"
+        ]
+    );
+    assert!(
+        printed.iter().all(|line| line.starts_with("upload: ")),
+        "{printed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_follow_files_walk_follows_linked_files_and_no_linked_folder() {
+    let (_directory, tree) = linked_tree();
+    let (outcome, keys, _) = walk_in_mode(request(&tree), localfs::SymlinkMode::FollowFiles);
+    assert!(matches!(outcome, ProducerOutcome::WalkCompleted));
+    assert_eq!(
+        keys,
+        ["prefix/escape", "prefix/file-link", "prefix/sub/file.txt"]
+    );
+    let (_, followed, _) = walk_in_mode(request(&tree), localfs::SymlinkMode::Follow);
+    assert_eq!(followed.len(), 4, "{followed:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_error_walk_fails_the_command_on_a_link_that_escapes() {
+    let (_directory, tree) = linked_tree();
+    let (outcome, keys, printed) = walk_in_mode(request(&tree), localfs::SymlinkMode::Error);
+    let ProducerOutcome::LinkRefused(error) = outcome else {
+        panic!("the walk went on: {outcome:?}");
+    };
+    let escape = tree.join("escape").display().to_string();
+    assert!(error.starts_with(&escape), "{error}");
+    assert!(error.contains("which is outside"), "{error}");
+    assert!(keys.is_empty(), "{keys:?}");
+    assert_eq!(printed, [format!("fatal error: {error}\n")]);
 }

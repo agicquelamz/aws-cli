@@ -34,7 +34,9 @@ pub(crate) fn open_local_root(request: &TransferRequest) -> io::Result<Option<Lo
 fn open_walk_root(request: &TransferRequest) -> io::Result<LocalRoot> {
     // Upstream's file generator checks for a link before anything else
     // (`FileGenerator.should_ignore_file`).
-    if request.links.drops_root() {
+    // A root that is a directory resolves inside itself, so no mode refuses
+    // it; a refusal would still fail the open rather than walk.
+    if request.links.drops_root().map_err(io::Error::other)? {
         return Ok(LocalRoot::Unfollowed);
     }
     let root = &request.local_root;
@@ -71,15 +73,10 @@ pub(crate) fn produce_walk(
         }
         LocalRoot::Unfollowed => return ProducerOutcome::WalkCompleted,
     };
-    let walk = Walk {
-        request,
-        scheduler,
-        state,
-        list: |path: &Path| localfs::invocation().read_dir(path),
-    };
+    let walk = Walk::new(request, scheduler, state);
     match walk.run(source) {
         Ok(()) => ProducerOutcome::WalkCompleted,
-        Err(error) => ProducerOutcome::WalkFailed(error),
+        Err(error) => walk.failed(error),
     }
 }
 
@@ -88,6 +85,23 @@ struct Walk<'a, L> {
     scheduler: &'a Arc<Scheduler>,
     state: &'a interrupt::State,
     list: L,
+    /// Whether the walk stopped on a link the symlink mode refuses.
+    refused: std::cell::Cell<bool>,
+}
+impl<'a> Walk<'a, fn(&Path) -> io::Result<ReadDir>> {
+    fn new(
+        request: &'a TransferRequest,
+        scheduler: &'a Arc<Scheduler>,
+        state: &'a interrupt::State,
+    ) -> Self {
+        Self {
+            request,
+            scheduler,
+            state,
+            list: |path: &Path| localfs::invocation().read_dir(path),
+            refused: std::cell::Cell::new(false),
+        }
+    }
 }
 
 struct Listed {
@@ -110,6 +124,15 @@ struct Frame {
 }
 
 impl<L: Fn(&Path) -> io::Result<ReadDir>> Walk<'_, L> {
+    /// The outcome of a walk that stopped on `error`.
+    fn failed(&self, error: String) -> ProducerOutcome {
+        if self.refused.get() {
+            ProducerOutcome::LinkRefused(error)
+        } else {
+            ProducerOutcome::WalkFailed(error)
+        }
+    }
+
     fn run(&self, source: ReadDir) -> Result<(), String> {
         let mut frames = vec![self.list_directory(PathBuf::new(), source)?];
         while let Some(file) = self.next_file(&mut frames)? {
@@ -218,7 +241,7 @@ impl<L: Fn(&Path) -> io::Result<ReadDir>> Walk<'_, L> {
         local_path: &Path,
     ) -> Result<Option<Frame>, String> {
         let path = transfer::build_recursive_source_path(&self.request.local_root, &relative);
-        if self.request.links.drops(&path) {
+        if self.drops(&path)? {
             return Ok(None);
         }
         let skip = match (self.list)(&path) {
@@ -254,7 +277,7 @@ impl<L: Fn(&Path) -> io::Result<ReadDir>> Walk<'_, L> {
 
     fn list_entry(&self, relative: &Path) -> Result<Option<bool>, String> {
         let path = transfer::build_recursive_source_path(&self.request.local_root, relative);
-        if self.request.links.drops(&path) {
+        if self.drops(&path)? {
             return Ok(None);
         }
         match transfer::recursive_upload_walk_step(&path).unwrap_or(UploadWalkStep::Inspect) {
@@ -278,6 +301,20 @@ impl<L: Fn(&Path) -> io::Result<ReadDir>> Walk<'_, L> {
                 }
             },
         }
+    }
+
+    /// Whether the link policy drops the entry at `path`. A refusal
+    /// (`AWS_CLI_FILE_SYMLINKS=error`) ends the command as upstream's file
+    /// generator raising does: the fatal error is published, the transfers
+    /// in flight are canceled, and the walk stops.
+    fn drops(&self, path: &Path) -> Result<bool, String> {
+        self.request.links.drops(path).map_err(|violation| {
+            self.refused.set(true);
+            let message = violation.to_string();
+            self.scheduler
+                .cancel_for_exception(message.clone().into_bytes(), self.state);
+            message
+        })
     }
 
     fn skip(&self, path: &Path, skip: SourceSkip) -> Result<(), String> {
@@ -337,16 +374,9 @@ pub(crate) fn produce_sync_walk<D: Destination<Name = Vec<u8>>>(
     state: &interrupt::State,
     comparator: &mut Comparator<D>,
 ) -> Result<ProducerOutcome, D::Error> {
+    let walk = Walk::new(request, scheduler, state);
     let walked = match source {
-        LocalRoot::Directory(source) => {
-            let walk = Walk {
-                request,
-                scheduler,
-                state,
-                list: |path: &Path| localfs::invocation().read_dir(path),
-            };
-            walk.run_sync(source, comparator)
-        }
+        LocalRoot::Directory(source) => walk.run_sync(source, comparator),
         LocalRoot::Skipped(skip) => scheduler
             .skip_upload_source(&request.local_root, skip)
             .map_err(|error| SyncWalkError::Walk(error.to_string())),
@@ -365,7 +395,7 @@ pub(crate) fn produce_sync_walk<D: Destination<Name = Vec<u8>>>(
             })
         }
         Ok(()) => Ok(ProducerOutcome::WalkCompleted),
-        Err(SyncWalkError::Walk(error)) => Ok(ProducerOutcome::WalkFailed(error)),
+        Err(SyncWalkError::Walk(error)) => Ok(walk.failed(error)),
         Err(SyncWalkError::Destination(error)) => Err(error),
     }
 }
@@ -389,12 +419,7 @@ impl<'a> LocalDestination<'a> {
         state: &'a interrupt::State,
     ) -> Self {
         Self {
-            walk: Walk {
-                request,
-                scheduler,
-                state,
-                list: |path: &Path| localfs::invocation().read_dir(path),
-            },
+            walk: Walk::new(request, scheduler, state),
             frames: None,
         }
     }

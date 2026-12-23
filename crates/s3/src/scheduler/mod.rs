@@ -362,6 +362,7 @@ impl Scheduler {
         let state = lock(&self.state);
         Finished {
             fatal: state.fatal.clone(),
+            raised: self.raised.load(Ordering::Acquire),
             canceled: self.interrupted(),
             failed: state.stats.failed,
             warned: state.warned,

@@ -9,6 +9,12 @@ use std::path::{Path, PathBuf};
 ///
 /// An experiment knob standing in for a global flag or profile setting; the
 /// bootstrap policy ([`FileSystemPolicy::from_environment`]) reads it.
+///
+/// The mode it sets is a ceiling for the commands that walk folders: a
+/// command's flag can only narrow it, in [`SymlinkMode`]'s tightening
+/// order, and never loosens it. The s3 commands' `--follow-symlinks` binds
+/// to true when absent, so it leaves the mode as it is, and
+/// `--no-follow-symlinks` narrows it to `skip` (`error` stays `error`).
 pub const SYMLINKS_ENV_VAR: &str = "AWS_CLI_FILE_SYMLINKS";
 
 /// What a folder walk does when it meets a symbolic link.

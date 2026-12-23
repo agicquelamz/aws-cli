@@ -69,7 +69,10 @@ impl LocalFs {
     /// Applies a command's shared symlink options.
     ///
     /// `--symlinks MODE` wins; `--no-follow-symlinks` means `skip`;
-    /// `--follow-symlinks` means `follow`; neither keeps the policy. With
+    /// `--follow-symlinks` means `follow`; neither keeps the policy. This
+    /// replaces a mode that is not locked, so a flag can loosen it; the s3
+    /// commands do not call it, since there the environment's mode is a
+    /// ceiling ([`crate::SYMLINKS_ENV_VAR`]). With
     /// `report_explicit`, a mode other than `follow` switches silent skip
     /// reporting to warn.
     ///

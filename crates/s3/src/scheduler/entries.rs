@@ -220,8 +220,26 @@ impl Scheduler {
     /// Whether `--no-follow-symlinks` drops the source a single upload names,
     /// a link, which upstream's file generator drops before it inspects or
     /// filters it (`FileGenerator.list_files`, `should_ignore_file`).
+    ///
+    /// A link the symlink mode refuses (`AWS_CLI_FILE_SYMLINKS=error`) is
+    /// dropped too, and ends the command with the refusal.
     pub fn drops_upload_operand(&self) -> bool {
-        self.request.links.drops_operand()
+        self.request
+            .links
+            .drops_operand()
+            .unwrap_or_else(|violation| {
+                self.raise_link_refusal(&violation);
+                true
+            })
+    }
+    /// Ends the command on a link the symlink mode refuses, as upstream's
+    /// file generator or download check raising does: the refusal is the
+    /// fatal error, and the transfers in flight are canceled.
+    fn raise_link_refusal(&self, violation: &localfs::PolicyViolation) {
+        self.cancel_for_exception(
+            violation.to_string().into_bytes(),
+            cli_core::interrupt::process_state(),
+        );
     }
     /// Whether `--include` and `--exclude` leave in the source named `name`.
     ///
@@ -411,8 +429,14 @@ impl Scheduler {
         } else if let EntryLocal::ParentEscape(relative) = &entry.local {
             transfer::parent_escape_warning(relative).into_bytes()
         } else {
-            let skipped = self.request.links.skips_download(&entry.local_path)
-                || (self.request.no_overwrite && self.operations.exists(&entry.local_path));
+            let skipped = match self.request.links.skips_download(&entry.local_path) {
+                Ok(skipped) => skipped,
+                Err(violation) => {
+                    self.raise_link_refusal(&violation);
+                    return Ok(true);
+                }
+            } || (self.request.no_overwrite
+                && self.operations.exists(&entry.local_path));
             if skipped {
                 lock(&self.state).stats.skipped += 1;
             }
