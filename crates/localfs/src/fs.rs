@@ -277,8 +277,18 @@ fn rooted_decision(
     root: &Path,
     mode: SymlinkMode,
 ) -> Result<Option<(String, SkipKind)>, PolicyViolation> {
-    // A chain of links too long to resolve leads nowhere known: outside.
-    let target = realpath(path);
+    // A chain of links too long to resolve leads nowhere known: it is
+    // refused, or left out, as one that leads outside.
+    let Some(target) = path::resolve(path) else {
+        if mode == SymlinkMode::Error {
+            return Err(PolicyViolation::refused(format!(
+                "{} is a chain of more than 40 symbolic links, which cannot be resolved.",
+                path.display()
+            )));
+        }
+        let reason = "chain of symbolic links that cannot be resolved".to_owned();
+        return Ok(Some((reason, SkipKind::BrokenLink)));
+    };
     let broken = !path.try_exists().unwrap_or(false);
     let inside = path::resolves_within(path, [root]);
     if mode == SymlinkMode::Error {

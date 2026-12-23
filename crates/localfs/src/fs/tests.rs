@@ -191,14 +191,20 @@ fn a_chain_too_long_to_resolve_is_outside_the_root() -> TestResult {
         target = scratch.link(&format!("root/link{hop}"), &target)?;
     }
     let within = mode(SymlinkMode::WithinRoot)?;
-    let decision = within.link_decision(&target, &root, LinkQuery::default());
-    assert_eq!(kind(decision)?, Some(SkipKind::BrokenLink));
+    let decision = within.link_decision(&target, &root, LinkQuery::default())?;
+    let (reason, skip) = decision.ok_or("kept")?;
+    assert_eq!(skip, SkipKind::BrokenLink);
+    assert!(reason.contains("cannot be resolved"), "{reason}");
     let error = mode(SymlinkMode::Error)?;
+    let refused = error
+        .link_decision(&target, &root, LinkQuery::default())
+        .err()
+        .ok_or("kept")?;
     assert!(
-        error
-            .link_decision(&target, &root, LinkQuery::default())
-            .is_err()
+        refused.message().contains("cannot be resolved"),
+        "{refused}"
     );
+    assert!(!refused.message().contains("outside"), "{refused}");
     let contained = with(Overrides {
         root: Some(Some(root.clone())),
         ..Overrides::default()
