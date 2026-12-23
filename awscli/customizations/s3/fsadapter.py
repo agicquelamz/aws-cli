@@ -20,9 +20,10 @@ from s3transfer.utils import OSUtils, ReadFileChunk
 from awscli.localfs import (
     LocalFS,
     PolicyViolation,
-    SymlinkMode,
     get_localfs,
+    localfs_for_command,
 )
+from awscli.localfs_adapters.native import for_named_native
 
 CRT_CONSUMER = 'the CRT S3 client'
 CRT_TLS_CONSUMER = 'the CRT TLS context'
@@ -38,12 +39,11 @@ def localfs_with_follow(follow_symlinks, session=None):
     change.
     """
     args = types.SimpleNamespace(follow_symlinks=follow_symlinks)
-    fs = get_localfs(session)
-    if not isinstance(fs, LocalFS):
+    if session is not None and not isinstance(get_localfs(session), LocalFS):
         # get_localfs returns whatever the session's component is; a mock
         # session (unit tests) hands back a mock.
-        fs = get_localfs(None)
-    return fs.with_command_args(args, report_explicit=False)
+        session = None
+    return localfs_for_command(session, args, report_explicit=False)
 
 
 def localfs_from_params(params, session=None):
@@ -85,14 +85,7 @@ def for_native_config_file(fs, path, consumer):
     The symlink mode is about reading folders; a configured file is
     followed as it is today unless a sandbox has fixed the mode.
     """
-    # LOCALFS-GAP: for_native has no way to say "this path was named
-    # explicitly, do not apply the folder symlink mode". Proposed:
-    # for_native(path, ..., follow=True).
-    try:
-        fs = fs.with_policy(symlinks=SymlinkMode.FOLLOW)
-    except PolicyViolation:
-        pass
-    return fs.for_native(path, consumer=consumer)
+    return for_named_native(fs, path, consumer=consumer)
 
 
 class LocalFSOSUtils(OSUtils):

@@ -12,6 +12,7 @@
 # language governing permissions and limitations under the License.
 """Shared argument definitions and session wiring for the localfs layer."""
 
+import dataclasses
 import functools
 import os
 import sys
@@ -91,13 +92,54 @@ def get_localfs(session=None):
     if isinstance(fs, LocalFS):
         return fs
     fs = LocalFS(policy_from_environment())
-    if type(session).__module__.startswith('unittest.mock'):
+    if _is_mock(session):
         # Don't register a real component on a mock session.
         return fs
     try:
         session.register_component(COMPONENT_NAME, fs)
     except AttributeError:
         pass
+    return fs
+
+
+def _is_mock(session):
+    return type(session).__module__.startswith('unittest.mock')
+
+
+def localfs_for_command(session, parsed_args, report_explicit=True):
+    """Return the command's ``LocalFS`` and register it on ``session``.
+
+    The command's layer is the session's narrowed by the command's
+    symlink options (:meth:`LocalFS.with_command_args`). It is
+    registered as the session's component, so code below the command
+    that only has the session (``get_localfs(session)``: caches, model
+    loading, ``file://`` parameters) sees the command's policy: a field
+    the command or a sandbox narrowed reaches it.
+
+    The link handling the options choose (``symlinks``,
+    ``junctions_are_links``, ``skip_reporting``) is the exception: it
+    applies to the command's folder walks and hand-offs, which is what
+    the options mean ("when reading local folders"), and not to the
+    files deeper code reads by name. v2's ``--no-follow-symlinks`` never
+    changed how a credential cache or a model file was opened.
+    """
+    base = get_localfs(session)
+    fs = base.with_command_args(parsed_args, report_explicit=report_explicit)
+    if session is not None and fs is not base and not _is_mock(session):
+        policy = dataclasses.replace(
+            fs.policy,
+            symlinks=base.policy.symlinks,
+            junctions_are_links=base.policy.junctions_are_links,
+            skip_reporting=base.policy.skip_reporting,
+        )
+        if policy != base.policy:
+            registered = LocalFS(
+                policy, stderr=base._stderr, is_junction=base._is_junction
+            )
+            try:
+                session.register_component(COMPONENT_NAME, registered)
+            except AttributeError:
+                pass
     return fs
 
 

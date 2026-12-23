@@ -76,6 +76,9 @@ from awscli.lazy_emitter import LazyInitEmitter
 from awscli.localfs.lazy import (
     check_environment as check_localfs_environment,
 )
+from awscli.localfs.lazy import (
+    check_native_tls_paths_at_startup,
+)
 from awscli.logger import (
     disable_crt_logging,
     enable_crt_logging,
@@ -633,6 +636,9 @@ class CLIDriver:
             check_localfs_environment()
             validate_preferred_output_encoding()
             self._emit_session_event(parsed_args)
+            check_native_tls_paths_at_startup(
+                self.session, getattr(parsed_args, 'verify_ssl', None)
+            )
             HISTORY_RECORDER.record('CLI_VERSION', self._cli_version(), 'CLI')
             HISTORY_RECORDER.record('CLI_ARGUMENTS', args, 'CLI')
             command = self._get_command(command_table, parsed_args)

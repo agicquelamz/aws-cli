@@ -16,12 +16,58 @@ botocore never opens these files: urllib3 and the ``ssl`` module pass the
 paths to OpenSSL, which opens them (again for every new connection). The
 CLI can only check the paths before the hand-off, with
 ``LocalFS.for_native``. Under the default policy the checks never fail.
+
+The driver runs :func:`check_native_tls_paths` once, after the session
+and global arguments are set up and before the command runs (see
+``awscli.localfs.lazy.check_native_tls_paths_at_startup``).
 """
 
 import os
 import sys
 
-from awscli.localfs import get_localfs
+from awscli.localfs import (
+    LinkAtWriteTarget,
+    PolicyViolation,
+    SymlinkMode,
+    get_localfs,
+)
+
+
+def may_refuse_named_native(policy):
+    """Whether :func:`for_named_native` can refuse a path under ``policy``.
+
+    False for the default policy and for any policy that only changes
+    the symlink mode, which named files ignore unless it is locked.
+    """
+    return bool(
+        policy.root is not None
+        or policy.allowed_roots
+        or policy.read_only
+        or not policy.allow_special_files
+        or policy.link_at_write_target is LinkAtWriteTarget.REFUSE
+        or (
+            'symlinks' in policy.locked
+            and policy.symlinks is not SymlinkMode.FOLLOW
+        )
+    )
+
+
+def for_named_native(fs, path, *, write=False, consumer=None):
+    """``for_native`` for a file named in configuration or the
+    environment (a CA bundle, a proxy certificate, ``SSLKEYLOGFILE``).
+
+    The symlink mode is about reading folders, so a link at a file the
+    configuration names is followed, as it always was, unless a sandbox
+    has fixed the mode. Refusing it would fail every command on hosts
+    whose CA bundle is a link (``/etc/pki/tls/certs/ca-bundle.crt`` on
+    Fedora and Amazon Linux). Containment, read-only and special-file
+    checks still apply.
+    """
+    try:
+        fs = fs.with_policy(symlinks=SymlinkMode.FOLLOW)
+    except PolicyViolation:
+        pass
+    return fs.for_native(path, write=write, consumer=consumer)
 
 
 def resolve_ca_bundle(session, verify=None):
@@ -68,11 +114,11 @@ def check_native_tls_paths(session, verify=None, localfs=None):
 
     Call after global arguments are resolved (``verify`` is the resolved
     ``--ca-bundle`` / ``--no-verify-ssl`` value) and before the first
-    client is created.
+    client is created. Each path is checked with :func:`for_named_native`.
 
     Raises:
         PolicyViolation: a path is refused by the invocation's policy.
     """
     fs = localfs or get_localfs(session)
     for path, write, consumer in native_tls_paths(session, verify):
-        fs.for_native(path, write=write, consumer=consumer)
+        for_named_native(fs, path, write=write, consumer=consumer)

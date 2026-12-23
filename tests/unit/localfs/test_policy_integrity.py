@@ -24,7 +24,10 @@ from awscli.localfs import (
     PolicyViolation,
     SymlinkMode,
 )
-from awscli.localfs.arguments import policy_from_environment
+from awscli.localfs.arguments import (
+    localfs_for_command,
+    policy_from_environment,
+)
 from awscli.localfs.lazy import check_environment
 from awscli.localfs.policy import SYMLINKS_ENV_VAR
 from awscli.testutils import create_clidriver
@@ -138,3 +141,32 @@ class TestFlagsOnlyNarrowTheEnvironment:
     def test_default_policy_takes_the_flag(self):
         fs = LocalFS().with_command_args(_args(symlinks='within-root'))
         assert fs.policy.symlinks is SymlinkMode.WITHIN_ROOT
+
+
+class TestLocalFSForCommand:
+    class Session:
+        def __init__(self, fs):
+            self.components = {'localfs': fs}
+
+        def get_component(self, name):
+            return self.components[name]
+
+        def register_component(self, name, value):
+            self.components[name] = value
+
+    def test_link_options_stay_with_the_command(self):
+        base = LocalFS()
+        session = self.Session(base)
+        fs = localfs_for_command(session, _args(follow_symlinks=False))
+        assert fs.policy.symlinks is SymlinkMode.SKIP
+        assert session.components['localfs'] is base
+
+    def test_other_narrowing_reaches_the_session(self):
+        base = LocalFS()
+        session = self.Session(base)
+        args = _args(symlinks='skip')
+        narrowed = base.with_policy(read_only=True)
+        session.components['localfs'] = narrowed
+        fs = localfs_for_command(session, args)
+        assert fs.policy.read_only
+        assert session.components['localfs'] is narrowed

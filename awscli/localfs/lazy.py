@@ -18,6 +18,7 @@ layer is loaded the first time a command actually touches a local file.
 """
 
 import os
+import sys
 
 
 def get_localfs(session=None):
@@ -25,6 +26,36 @@ def get_localfs(session=None):
     from awscli.localfs.arguments import get_localfs as _get_localfs
 
     return _get_localfs(session)
+
+
+def check_native_tls_paths_at_startup(session, verify=None):
+    """Check the TLS files botocore will hand to OpenSSL.
+
+    See ``awscli.localfs_adapters.native.check_native_tls_paths``. The
+    files are named by configuration, so the symlink mode (set by
+    ``AWS_CLI_FILE_SYMLINKS`` or a flag) never refuses them; only a
+    policy with containment, read-only, special-file or locked-link
+    rules can. Such a policy is registered on the session; without one
+    this returns without reading the configuration, and imports nothing
+    when the layer isn't loaded, so startup is unchanged.
+
+    Raises:
+        PolicyViolation: a path is refused by the invocation's policy.
+    """
+    try:
+        fs = session.get_component('localfs')
+    except (ValueError, AttributeError, KeyError):
+        return
+    core = sys.modules.get('awscli.localfs.core')
+    if core is None or not isinstance(fs, core.LocalFS):
+        return
+    from awscli.localfs_adapters.native import (
+        check_native_tls_paths,
+        may_refuse_named_native,
+    )
+
+    if may_refuse_named_native(fs.policy):
+        check_native_tls_paths(session, verify, localfs=fs)
 
 
 def check_environment(environ=None):

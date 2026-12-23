@@ -24,7 +24,13 @@ from awscli.customizations.cloudformation.artifact_exporter import Template
 from awscli.customizations.cloudformation.yamlhelper import yaml_dump
 from awscli.customizations.commands import BasicCommand
 from awscli.customizations.s3uploader import S3Uploader
-from awscli.localfs import PathKind, SkipReport, get_localfs, path_arg
+from awscli.localfs import (
+    PathKind,
+    SkipReport,
+    get_localfs,
+    localfs_for_command,
+    path_arg,
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -128,7 +134,7 @@ class PackageCommand(BasicCommand):
             region_name=parsed_globals.region,
             verify=parsed_globals.verify_ssl,
         )
-        self._fs = get_localfs(self._session).with_command_args(parsed_args)
+        self._fs = localfs_for_command(self._session, parsed_args)
         self._report = SkipReport()
 
         # --template-file is relative to the current folder.
