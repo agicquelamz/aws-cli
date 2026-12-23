@@ -1276,3 +1276,106 @@ fn a_single_downloads_head_asks_for_the_checksum_when_the_download_checks_it() {
         );
     }
 }
+
+/// A sync download with `--delete` into `root` under `links`, where S3
+/// holds `objects`, each one byte: the warnings it printed.
+#[cfg(unix)]
+fn sync_delete_with_links(
+    root: &Path,
+    links: impl FnOnce(&Path) -> crate::transfer::LinkPolicy,
+    objects: &[&str],
+) -> Vec<String> {
+    let strategies = crate::sync::Strategies {
+        both: crate::sync::BothSides::SizeOnly,
+        destination_only: crate::sync::DestinationOnly::Delete,
+        ..crate::sync::Strategies::default()
+    };
+    let local_root = crate::transfer::normalize_local_directory_root(root);
+    let request = recursive::TransferRequest {
+        links: links(&local_root),
+        local_root,
+        sync: Some(crate::sync::Plan {
+            strategies,
+            ..crate::sync::Plan::default()
+        }),
+        ..request()
+    };
+    let sink = Arc::new(RecordingSink::default());
+    let scheduler = Scheduler::new(
+        request.clone(),
+        "/".into(),
+        Arc::new(FakeOperations::default()),
+        sink.clone(),
+    );
+    let state = interrupt::State::new();
+    let produced = produce_sync_listing_with(&request, &state, &scheduler, strategies, |select| {
+        produce_listing_with(
+            &request,
+            &state,
+            Arc::clone(&scheduler),
+            |scheduler| SubmitQueue::new(scheduler, 4),
+            |_, callback| {
+                for name in objects {
+                    let entry = crt::s3::ListEntry {
+                        name: name.as_bytes().to_vec(),
+                        size: 1,
+                        ..crt::s3::ListEntry::new(EntryKind::Object)
+                    };
+                    assert_eq!(callback(entry), 0);
+                }
+                crt::s3::ListResult::default()
+            },
+            select,
+        )
+    });
+    scheduler.drain();
+    assert!(produced.exhausted(false), "{:?}", produced.outcome);
+    let events = sink.0.lock().unwrap_or_else(|error| error.into_inner());
+    events
+        .iter()
+        .filter_map(|event| match event {
+            crate::results::Event::Warning(text) => {
+                Some(String::from_utf8_lossy(text).into_owned())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_within_root_sync_delete_keeps_a_file_paired_under_another_name() -> io::Result<()> {
+    let root = TemporaryDirectory::new("aliased-delete")?;
+    std::fs::create_dir_all(root.0.join("real"))?;
+    std::fs::write(root.0.join("real/f"), b"f")?;
+    std::fs::write(root.0.join("h"), b"h")?;
+    std::fs::write(root.0.join("other"), b"o")?;
+    std::os::unix::fs::symlink("real", root.0.join("alias"))?;
+    std::os::unix::fs::symlink("h", root.0.join("g"))?;
+    let within = |root: &Path| {
+        crate::transfer::LinkPolicy::from_flag_and_mode(
+            true,
+            localfs::SymlinkMode::WithinRoot,
+            root,
+        )
+    };
+    let warnings = sync_delete_with_links(&root.0, within, &["alias/f", "g"]);
+    assert!(root.0.join("real/f").exists() && root.0.join("h").exists());
+    assert!(!root.0.join("other").exists());
+    let kept = |path: &str| {
+        format!(
+            "warning: Skipping delete of {}. It is the same file as one the sync pairs.",
+            crate::transfer::display_local_path(Path::new("/"), &root.0.join(path)).display()
+        )
+    };
+    assert_eq!(warnings, [kept("h"), kept("real/f")]);
+    // `follow` removes them, as upstream does.
+    let warnings = sync_delete_with_links(
+        &root.0,
+        |_| crate::transfer::LinkPolicy::Follow,
+        &["alias/f", "g"],
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!root.0.join("real/f").exists() && !root.0.join("h").exists());
+    Ok(())
+}

@@ -211,6 +211,17 @@ impl LinkPolicy {
                 .iter()
                 .any(|parent| is_link(parent))
     }
+    /// Whether a sync download's `--delete` waits for the whole listing and
+    /// keeps a file that is the one a paired entry names under another
+    /// spelling: only under [`LinkPolicy::Decide`].
+    ///
+    /// There `dir/alias -> dir/real` lists `alias/f` and `real/f`. When S3
+    /// holds `alias/f` only, `real/f` is destination-only, and removing it
+    /// would remove the file `alias/f` was paired with. Upstream removes
+    /// it, and `follow` and `--no-follow-symlinks` still do.
+    pub fn keeps_aliased_deletes(&self) -> bool {
+        matches!(self, Self::Decide { .. })
+    }
     /// Whether a download leaves out the link at `path`, a step on its way:
     /// s3handler's `_is_unfollowable_link`, whose link test counts
     /// junctions.

@@ -587,6 +587,17 @@ impl Scheduler {
             ..Entry::default()
         })
     }
+    /// Leaves the file at `local_path`, which a sync download's `--delete`
+    /// would remove, with a skip warning saying why (`reason`): the command
+    /// exits 2, as for other skips.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Output`] when the result sink cannot take the warning.
+    pub fn keep_local_file(&self, local_path: &Path, reason: &str) -> Result<(), Error> {
+        let display = transfer::display_local_path(&self.cwd, local_path);
+        self.publish_skip_warning(transfer::kept_delete_warning(&display, reason))
+    }
     /// Removes the file at `local_path` only a sync download's destination
     /// holds, under `--delete`, or reports it under a dry run. A path the
     /// link policy keeps, one that goes through a link to a folder below
@@ -602,11 +613,10 @@ impl Scheduler {
             return Ok(());
         }
         if self.request.links.keeps_deleted_through_link(local_path) {
-            let display = transfer::display_local_path(&self.cwd, local_path);
-            return self.publish_skip_warning(transfer::kept_delete_warning(
-                &display,
+            return self.keep_local_file(
+                local_path,
                 "It is reached through a symbolic link to a folder.",
-            ));
+            );
         }
         let line = self.local_delete_line(local_path);
         if self.request.dryrun {

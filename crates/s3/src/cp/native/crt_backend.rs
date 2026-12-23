@@ -494,6 +494,7 @@ fn produce_sync_listing_with(
         strategies,
         comparator: Comparator::new(strategies, LocalSide::Destination, destination),
         failure: None,
+        aliases: request.links.keeps_aliased_deletes().then(Aliases::default),
     };
     let mut produced = produce(&mut select);
     if let Some(error) = select.failure {
@@ -508,8 +509,49 @@ struct SyncDownload<'a> {
     strategies: crate::sync::Strategies,
     comparator: Comparator<producer::LocalDestination<'a>>,
     failure: Option<String>,
+    /// The paired and the destination-only files, when `--delete` waits for
+    /// the listing to keep a file a paired one names
+    /// ([`transfer::LinkPolicy::keeps_aliased_deletes`]).
+    aliases: Option<Aliases>,
+}
+/// The real paths of the files a sync download paired, and the
+/// destination-only files whose removal waits until every pair is known.
+#[derive(Debug, Default)]
+struct Aliases {
+    paired: std::collections::HashSet<PathBuf>,
+    deferred: Vec<PathBuf>,
 }
 impl SyncDownload<'_> {
+    /// Records the file an object paired with, by real path.
+    fn record_pair(&mut self, relative: &str) {
+        let Some(aliases) = self.aliases.as_mut() else {
+            return;
+        };
+        let root = transfer::normalize_local_directory_root(&self.request.local_root);
+        let path = transfer::build_recursive_destination_path(&root, relative);
+        aliases.paired.insert(localfs::realpath(&path));
+    }
+    /// Removes the destination-only files deferred until the listing
+    /// ended, keeping each that is a paired file under another spelling.
+    fn remove_deferred(&mut self, queue: &SubmitQueue) {
+        let Some(aliases) = self.aliases.take() else {
+            return;
+        };
+        for path in aliases.deferred {
+            let removed = if aliases.paired.contains(&localfs::realpath(&path)) {
+                self.scheduler
+                    .keep_local_file(&path, "It is the same file as one the sync pairs.")
+            } else {
+                queue.delete_local_file(path)
+            };
+            if let Err(error) = removed {
+                if !matches!(error, crate::scheduler::Error::QueueClosed) {
+                    self.scheduler.record_fatal(error);
+                }
+                return;
+            }
+        }
+    }
     fn raise(&mut self, error: String) {
         self.scheduler
             .cancel_for_exception(error.clone().into_bytes(), self.state);
@@ -601,8 +643,13 @@ impl Select for SyncDownload<'_> {
         let mut remover = FileRemover {
             request: self.request,
             queue,
+            deferred: self.aliases.as_mut().map(|aliases| &mut aliases.deferred),
         };
-        match self.comparator.pair(&source, &mut remover) {
+        let pairing = self.comparator.pair(&source, &mut remover);
+        if matches!(pairing, Ok(Pairing::Both(_))) {
+            self.record_pair(std::str::from_utf8(source.name).unwrap_or_default());
+        }
+        match pairing {
             Ok(Pairing::Both(true)) => Selection::QUEUE,
             Ok(Pairing::Both(false)) => Selection::Skip,
             Ok(Pairing::SourceOnly) => self.source_only(listed),
@@ -624,20 +671,30 @@ impl Select for SyncDownload<'_> {
         let mut remover = FileRemover {
             request: self.request,
             queue,
+            deferred: self.aliases.as_mut().map(|aliases| &mut aliases.deferred),
         };
-        if let Err(error) = self.comparator.finish(&mut remover) {
-            self.raise(error);
+        match self.comparator.finish(&mut remover) {
+            Err(error) => self.raise(error),
+            Ok(ControlFlow::Continue(())) => self.remove_deferred(queue),
+            Ok(ControlFlow::Break(())) => {}
         }
     }
 }
 struct FileRemover<'a> {
     request: &'a recursive::TransferRequest,
     queue: &'a SubmitQueue,
+    /// Where a destination-only file waits for the end of the listing,
+    /// when [`SyncDownload::aliases`] is kept.
+    deferred: Option<&'a mut Vec<PathBuf>>,
 }
 impl comparator::Remover<comparator::LocalName> for FileRemover<'_> {
     fn remove(&mut self, entry: comparator::Entry<comparator::LocalName>) -> ControlFlow<()> {
         let relative = entry.name.into_relative_path();
         let path = transfer::build_recursive_source_path(&self.request.local_root, &relative);
+        if let Some(deferred) = self.deferred.as_mut() {
+            deferred.push(path);
+            return ControlFlow::Continue(());
+        }
         match self.queue.delete_local_file(path) {
             Ok(()) => ControlFlow::Continue(()),
             Err(_) => ControlFlow::Break(()),
