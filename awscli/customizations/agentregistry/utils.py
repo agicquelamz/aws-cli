@@ -196,8 +196,11 @@ def _ssl_context(ca_bundle=None):
     """
     path = ca_bundle or get_cert_path(True)
     try:
-        # Checked hand-off: OpenSSL opens the bundle itself.
-        path = get_localfs().for_native(path, consumer='OpenSSL')
+        # Checked hand-off: OpenSSL opens the bundle itself, and follows
+        # the hashed links in a capath folder.
+        path = get_localfs().for_native(
+            path, consumer='OpenSSL', recursive=True
+        )
         if get_localfs().is_dir(path):
             return ssl.create_default_context(capath=path)
         return ssl.create_default_context(cafile=path)

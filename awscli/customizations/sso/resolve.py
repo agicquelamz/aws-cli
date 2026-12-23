@@ -124,8 +124,12 @@ def _follow_redirect(url, timeout=_DEFAULT_TIMEOUT, verify=None):
         # of links) itself.
         fs = get_localfs(None)
         if fs.is_dir(verify):
+            # OpenSSL follows the hashed links in the folder, so they
+            # are checked too.
             ssl_context.load_verify_locations(
-                capath=fs.for_native(verify, root=verify, consumer='OpenSSL')
+                capath=fs.for_native(
+                    verify, consumer='OpenSSL', recursive=True
+                )
             )
         else:
             ssl_context.load_verify_locations(

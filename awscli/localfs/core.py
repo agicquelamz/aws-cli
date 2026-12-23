@@ -1394,13 +1394,25 @@ class LocalFS:
     # ------------------------------------------------------------------
     # Native consumers
     # ------------------------------------------------------------------
-    def for_native(self, path, *, root=None, write=False, consumer=None):
+    def for_native(
+        self, path, *, root=None, write=False, consumer=None, recursive=False
+    ):
         """Return a path string for native code or a child process.
 
         For consumers that only take a path (CRT transfers, OpenSSL,
         ``scp``, ``docker``). Applies the checks that can be made on a
         path: containment, read-only, links and special files. The
         consumer opens the path later, so a race window remains.
+
+        A link at ``path`` is judged as a walk of ``root`` would judge
+        it; with no ``root`` (a path the customer named), a policy that
+        doesn't follow every link refuses it. Pass ``root`` only when
+        ``path`` was found inside a folder the command was given, never
+        ``path`` itself, which would make every link look contained.
+
+        ``recursive`` is for consumers that read a folder and follow the
+        links inside it (``scp -r``, an OpenSSL ``capath``): the folder
+        is walked, and any entry the policy would leave out is refused.
 
         Raises:
             PolicyNotEnforceable: the policy refuses a link here and the
@@ -1434,6 +1446,20 @@ class LocalFS:
         if not self.policy.allow_special_files and os.path.exists(p):
             if not stat.S_ISREG(os.stat(p).st_mode) and not os.path.isdir(p):
                 raise PolicyViolation(f'{p} is not a regular file.')
+        if (
+            recursive
+            and not write
+            and not self.policy.follows_links
+            and os.path.isdir(p)
+        ):
+            report = SkipReport()
+            for _ in self.walk(p, report=report):
+                pass
+            if report:
+                item, reason = report.items[0]
+                raise PolicyNotEnforceable(
+                    f'{item}: {reason}, and {what} would read it anyway.'
+                )
         return p
 
     # ------------------------------------------------------------------

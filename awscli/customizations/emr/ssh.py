@@ -17,31 +17,6 @@ import sys
 from awscli.customizations.configure import get_session_localfs
 from awscli.customizations.emr import constants, emrutils, sshutils
 from awscli.customizations.emr.command import Command
-from awscli.localfs import PolicyNotEnforceable, SkipReport, SymlinkMode
-
-
-def _for_scp_source(fs, path):
-    """Checked hand-off of a local path that ``scp -r`` reads.
-
-    ``for_native`` checks only the path itself; ``scp -r`` also follows
-    every link inside a folder. Under a policy that does not follow
-    links, a folder holding links is refused.
-    """
-    # LOCALFS-GAP: for_native has no way to say the consumer walks the
-    # folder recursively and follows links (scp -r, docker build, zip
-    # tools). Proposed: for_native(path, recursive=True) running this
-    # check.
-    path = fs.for_native(path, root=path, consumer='scp')
-    if fs.policy.symlinks is not SymlinkMode.FOLLOW and fs.is_dir(path):
-        report = SkipReport()
-        for _ in fs.walk(path, report=report):
-            pass
-        if report:
-            raise PolicyNotEnforceable(
-                f'{report.items[0][0]} is a symbolic link and scp would '
-                'follow it.'
-            )
-    return path
 
 KEY_PAIR_FILE_HELP_TEXT = (
     '\nA value for the variable Key Pair File '
@@ -284,7 +259,7 @@ class Put(Command):
         # Checked hand-off: scp/pscp read the key file and the local
         # source (recursively).
         key_file = fs.for_native(key_file, consumer='scp')
-        src = _for_scp_source(fs, parsed_args.src)
+        src = fs.for_native(parsed_args.src, consumer='scp', recursive=True)
         if emrutils.which('scp') or emrutils.which('scp.exe'):
             ssh_options = _build_ssh_options(parsed_args.ssh_options)
             command = ['scp', '-r'] + ssh_options + [
