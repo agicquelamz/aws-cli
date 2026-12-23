@@ -17,9 +17,31 @@ whole layer. Modules on the startup path import this one instead; the
 layer is loaded the first time a command actually touches a local file.
 """
 
+import os
+
 
 def get_localfs(session=None):
     """Same as :func:`awscli.localfs.get_localfs`, imported on first call."""
     from awscli.localfs.arguments import get_localfs as _get_localfs
 
     return _get_localfs(session)
+
+
+def check_environment(environ=None):
+    """Fail early on an invalid ``AWS_CLI_FILE_SYMLINKS``.
+
+    Called by the driver at startup, so every command (including
+    ``configure``) refuses a bad value with a configuration error,
+    instead of the first file access failing. Imports nothing unless
+    the variable is set.
+
+    Raises:
+        ConfigurationError: the value is not a symlink mode.
+    """
+    # The name is awscli.localfs.policy.SYMLINKS_ENV_VAR, spelled out
+    # so the common case (unset) imports nothing.
+    environ = os.environ if environ is None else environ
+    if environ.get('AWS_CLI_FILE_SYMLINKS'):
+        from awscli.localfs.policy import symlink_mode_from_environment
+
+        symlink_mode_from_environment(environ)

@@ -60,6 +60,11 @@ class PathKind(enum.Enum):
         )
 
 
+# Experiment only: an invocation-wide default, standing in for a global
+# flag or profile setting.
+SYMLINKS_ENV_VAR = 'AWS_CLI_FILE_SYMLINKS'
+
+
 class PolicyViolation(Exception):
     """An operation was refused because of the file-system policy."""
 
@@ -100,6 +105,13 @@ class FileSystemPolicy:
     The defaults reproduce the CLI's historical behavior: follow every
     link, write through links, no containment, special files allowed,
     and each call site keeps its own atomic-write behavior.
+
+    Precedence of the link mode: ``AWS_CLI_FILE_SYMLINKS`` sets the
+    invocation's mode, and a command's flags can only narrow it, never
+    loosen it (:meth:`LocalFS.with_command_args`). For example, with
+    ``AWS_CLI_FILE_SYMLINKS=skip``, ``--follow-symlinks`` does not make
+    ``s3`` follow links again, while ``--no-follow-symlinks`` under the
+    default policy still means ``skip``.
     """
 
     symlinks: SymlinkMode = SymlinkMode.FOLLOW
@@ -127,9 +139,34 @@ class FileSystemPolicy:
     def narrow(self, **overrides):
         """Return a copy of this policy with ``overrides`` applied.
 
+        Locks can only be added, never removed. ``root`` and
+        ``allowed_roots`` are stored as real paths, and a locked root
+        can only be narrowed to a folder whose real path is inside it.
+
         Raises:
-            PolicyViolation: an override would loosen a locked field.
+            PolicyViolation: an override would loosen a locked field or
+                remove a lock.
         """
+        if 'locked' in overrides:
+            locked = frozenset(overrides['locked'])
+            dropped = self.locked - locked
+            if dropped:
+                names = ', '.join(f'"{n}"' for n in sorted(dropped))
+                raise PolicyViolation(
+                    f'File-system policy fields {names} are fixed and '
+                    'cannot be unlocked.'
+                )
+            overrides['locked'] = locked
+        if 'root' in overrides and overrides['root'] is not None:
+            overrides['root'] = os.path.realpath(overrides['root'])
+        if 'allowed_roots' in overrides:
+            overrides['allowed_roots'] = tuple(
+                os.path.realpath(r) for r in overrides['allowed_roots']
+            )
+        if 'internal_roots' in overrides:
+            overrides['internal_roots'] = tuple(
+                os.path.abspath(r) for r in overrides['internal_roots']
+            )
         for name, value in overrides.items():
             if name not in self.locked:
                 continue
@@ -139,13 +176,6 @@ class FileSystemPolicy:
                     f'File-system policy field "{name}" is fixed at '
                     f'{_display(current)} and cannot be changed to '
                     f'{_display(value)}.'
-                )
-        if 'root' in overrides and overrides['root'] is not None:
-            overrides['root'] = os.path.abspath(overrides['root'])
-        for name in ('allowed_roots', 'internal_roots'):
-            if name in overrides:
-                overrides[name] = tuple(
-                    os.path.abspath(r) for r in overrides[name]
                 )
         return dataclasses.replace(self, **overrides)
 
@@ -170,23 +200,31 @@ def _is_tightening(name, current, new):
         return not new or not current
     if name == 'junctions_are_links':
         return bool(new) or not current
+    # Roots compare real paths, as containment checks do: narrowing to a
+    # link inside the root that points elsewhere is refused.
     if name == 'allowed_roots':
         if not current:
             return True
         return bool(new) and all(
-            any(_is_within(r, c) for c in current) for r in new
+            any(_is_within_real(r, c) for c in current) for r in new
         )
     if name == 'root':
         return current is None or (
-            new is not None and _is_within(new, current)
+            new is not None and _is_within_real(new, current)
         )
     return False
 
 
-def _is_within(path, root):
-    path = os.path.normcase(os.path.abspath(path))
-    root = os.path.normcase(os.path.abspath(root))
+def _is_within_real(path, root):
+    path = os.path.normcase(os.path.realpath(path))
+    root = os.path.normcase(os.path.realpath(root))
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def stricter_symlink_mode(current, requested):
+    """Return whichever of two link modes refuses more links."""
+    order = _TIGHTENING_ORDER['symlinks']
+    return max(current, requested, key=order.index)
 
 
 def symlink_mode_from_string(value):
@@ -197,3 +235,21 @@ def symlink_mode_from_string(value):
         raise ValueError(
             f'Invalid symlink mode "{value}". Valid values: {choices}.'
         )
+
+
+def symlink_mode_from_environment(environ=None):
+    """Return the mode ``AWS_CLI_FILE_SYMLINKS`` sets, or ``None``.
+
+    Raises:
+        ConfigurationError: the value is not a mode.
+    """
+    environ = os.environ if environ is None else environ
+    value = environ.get(SYMLINKS_ENV_VAR)
+    if not value:
+        return None
+    try:
+        return symlink_mode_from_string(value)
+    except ValueError as e:
+        from awscli.customizations.exceptions import ConfigurationError
+
+        raise ConfigurationError(f'{SYMLINKS_ENV_VAR}: {e}') from None

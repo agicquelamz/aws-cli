@@ -69,9 +69,11 @@ class TestLocalFSWithFollow:
         fs = localfs_with_follow(None)
         assert fs.policy.symlinks is SymlinkMode.WITHIN_ROOT
 
-    def test_flag_wins_over_invocation_policy(self, monkeypatch):
+    def test_flag_only_narrows_invocation_policy(self, monkeypatch):
         monkeypatch.setenv(SYMLINKS_ENV_VAR, 'skip')
-        assert localfs_with_follow(True).policy.symlinks is SymlinkMode.FOLLOW
+        assert localfs_with_follow(True).policy.symlinks is SymlinkMode.SKIP
+        monkeypatch.setenv(SYMLINKS_ENV_VAR, 'error')
+        assert localfs_with_follow(False).policy.symlinks is SymlinkMode.ERROR
         monkeypatch.setenv(SYMLINKS_ENV_VAR, 'follow')
         assert localfs_with_follow(False).policy.symlinks is SymlinkMode.SKIP
 
@@ -97,12 +99,17 @@ class TestCommandParametersPolicy:
         assert params['follow_symlinks'] is True
         assert params['localfs'].policy.symlinks is SymlinkMode.SKIP
 
-    def test_explicit_flag_overrides_policy(self, monkeypatch):
+    def test_explicit_flag_cannot_loosen_policy(self, monkeypatch):
         monkeypatch.setenv(SYMLINKS_ENV_VAR, 'skip')
         params = CommandParameters(
             'cp', {'follow_symlinks': True}, ''
         ).parameters
-        assert params['localfs'].policy.symlinks is SymlinkMode.FOLLOW
+        assert params['localfs'].policy.symlinks is SymlinkMode.SKIP
+
+    def test_params_without_value_keep_policy(self, monkeypatch):
+        monkeypatch.setenv(SYMLINKS_ENV_VAR, 'within-root')
+        fs = localfs_from_params({})
+        assert fs.policy.symlinks is SymlinkMode.WITHIN_ROOT
 
 
 def _fs(mode):

@@ -32,8 +32,10 @@ def localfs_with_follow(follow_symlinks, session=None):
     """Return a ``LocalFS`` for an s3 command's ``follow_symlinks`` value.
 
     ``None`` (neither flag given) keeps the invocation's policy; ``True``
-    or ``False`` override it. Skip reports stay silent so the command's
-    output does not change.
+    or ``False`` apply the flag, which can only narrow the mode
+    ``AWS_CLI_FILE_SYMLINKS`` set (with ``skip``, ``True`` keeps
+    ``skip``). Skip reports stay silent so the command's output does not
+    change.
     """
     args = types.SimpleNamespace(follow_symlinks=follow_symlinks)
     fs = get_localfs(session)
@@ -49,12 +51,14 @@ def localfs_from_params(params, session=None):
 
     Callers that build the parameters themselves (tests, other
     customizations) may not have one; derive it from
-    ``follow_symlinks`` as the commands did before.
+    ``follow_symlinks`` as the commands did before. A missing value
+    keeps the invocation's policy.
     """
     fs = params.get('localfs')
     if fs is None:
+        follow = params.get('follow_symlinks')
         fs = localfs_with_follow(
-            bool(params.get('follow_symlinks', True)), session
+            None if follow is None else bool(follow), session
         )
     return fs
 

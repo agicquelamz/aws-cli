@@ -44,6 +44,7 @@ from awscli.localfs.policy import (
     PolicyViolation,
     SkipReporting,
     SymlinkMode,
+    stricter_symlink_mode,
 )
 from awscli.localfs.roots import in_roots, real_roots
 from awscli.localfs.roots import is_within as _is_within
@@ -252,6 +253,10 @@ class LocalFS:
         ``--symlinks MODE`` (other than ``follow``) also makes walks
         treat Windows junctions as links. ``--no-follow-symlinks`` does
         not, so it leaves out exactly the links it always did.
+
+        A flag can only narrow the mode the policy already has (from
+        ``AWS_CLI_FILE_SYMLINKS``), never loosen it: with ``skip`` set,
+        ``--follow-symlinks`` keeps ``skip``.
         """
         overrides = {}
         mode = getattr(parsed_args, 'symlinks', None)
@@ -264,6 +269,10 @@ class LocalFS:
             overrides['symlinks'] = SymlinkMode.SKIP
         elif follow is True:
             overrides['symlinks'] = SymlinkMode.FOLLOW
+        if 'symlinks' in overrides:
+            overrides['symlinks'] = stricter_symlink_mode(
+                self.policy.symlinks, overrides['symlinks']
+            )
         if (
             report_explicit
             and overrides.get('symlinks', SymlinkMode.FOLLOW)

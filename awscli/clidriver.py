@@ -73,6 +73,9 @@ from awscli.help import (
     ServiceHelpCommand,
 )
 from awscli.lazy_emitter import LazyInitEmitter
+from awscli.localfs.lazy import (
+    check_environment as check_localfs_environment,
+)
 from awscli.logger import (
     disable_crt_logging,
     enable_crt_logging,
@@ -627,6 +630,7 @@ class CLIDriver:
             # command table.  This is why it's in the try/except clause.
             parsed_args, remaining = parser.parse_known_args(args)
             self._handle_top_level_args(parsed_args)
+            check_localfs_environment()
             validate_preferred_output_encoding()
             self._emit_session_event(parsed_args)
             HISTORY_RECORDER.record('CLI_VERSION', self._cli_version(), 'CLI')

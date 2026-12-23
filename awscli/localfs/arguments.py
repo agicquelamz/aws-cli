@@ -19,16 +19,15 @@ import sys
 from awscli.arguments import CustomArgument
 from awscli.localfs.core import LocalFS
 from awscli.localfs.policy import (
+    SYMLINKS_ENV_VAR,
     FileSystemPolicy,
     PathKind,
     SymlinkMode,
+    symlink_mode_from_environment,
 )
 from awscli.localfs.roots import default_internal_roots  # noqa: F401
 
 COMPONENT_NAME = 'localfs'
-# Experiment only: an invocation-wide default, standing in for a global
-# flag or profile setting.
-SYMLINKS_ENV_VAR = 'AWS_CLI_FILE_SYMLINKS'
 
 _FILE_PREFIXES = ('file://', 'fileb://')
 
@@ -40,8 +39,13 @@ def policy_from_environment(environ=None):
     command options are parsed): config and credential loading, the
     credential chain, shorthand ``@=`` files, help rendering. Command
     options (``--symlinks``, ``--no-follow-symlinks``) can't reach it;
-    only the environment (``AWS_CLI_FILE_SYMLINKS``) can. Shipped data
-    folders are internal roots.
+    only the environment (``AWS_CLI_FILE_SYMLINKS``) can, and command
+    options can then only narrow it. Shipped data folders are internal
+    roots.
+
+    Raises:
+        ConfigurationError: ``AWS_CLI_FILE_SYMLINKS`` is not a mode. The
+            driver checks this at startup (``lazy.check_environment``).
     """
     environ = os.environ if environ is None else environ
     return _environment_policy(environ.get(SYMLINKS_ENV_VAR) or None)
@@ -54,7 +58,9 @@ def _environment_policy(mode):
     # FileSystemPolicy is frozen and narrow() returns a copy.
     overrides = {'internal_roots': default_internal_roots()}
     if mode:
-        overrides['symlinks'] = SymlinkMode(mode)
+        overrides['symlinks'] = symlink_mode_from_environment(
+            {SYMLINKS_ENV_VAR: mode}
+        )
         if overrides['symlinks'] is not SymlinkMode.FOLLOW:
             # An opt-in mode judges junctions as links (see
             # FileSystemPolicy.junctions_are_links).
