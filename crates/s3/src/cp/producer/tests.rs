@@ -328,7 +328,6 @@ fn walk_in_order(
         state: &state,
         list,
         refused: std::cell::Cell::new(false),
-        entered: std::cell::RefCell::default(),
     };
     let outcome = walk.run(source);
     scheduler.drain();
@@ -1915,12 +1914,64 @@ fn a_within_root_walk_cuts_a_cycle_of_links_between_folders() {
             matches!(outcome, ProducerOutcome::WalkCompleted),
             "{mode:?}"
         );
-        // Each folder is entered once through a link at most: `a/to_b` is
-        // the first way into `b`, and `a/to_b/to_a` leads back to `a`.
+        // Each link is cut where it leads back into a folder the walk is
+        // inside: `a/to_b/to_a` to `a`, and `b/to_a/to_b` to `b`.
         assert_eq!(
             keys,
-            ["prefix/a/f", "prefix/a/to_b/g", "prefix/b/g"],
+            [
+                "prefix/a/f",
+                "prefix/a/to_b/g",
+                "prefix/b/g",
+                "prefix/b/to_a/f"
+            ],
             "{mode:?}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_within_root_walk_lists_every_link_to_the_same_folder() {
+    let directory = Directory::new();
+    let tree = directory.0.join("tree");
+    fs::create_dir_all(tree.join("real")).expect("real");
+    fs::write(tree.join("real/f"), b"f").expect("real/f");
+    std::os::unix::fs::symlink("real", tree.join("l1")).expect("l1");
+    std::os::unix::fs::symlink("real", tree.join("l2")).expect("l2");
+    for mode in [
+        localfs::SymlinkMode::WithinRoot,
+        localfs::SymlinkMode::Error,
+    ] {
+        let (outcome, keys, _) = walk_in_mode(request(&tree), mode);
+        assert!(
+            matches!(outcome, ProducerOutcome::WalkCompleted),
+            "{mode:?}"
+        );
+        assert_eq!(
+            keys,
+            ["prefix/l1/f", "prefix/l2/f", "prefix/real/f"],
+            "{mode:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_within_root_walk_lists_a_link_to_an_excluded_folder() {
+    let directory = Directory::new();
+    let tree = directory.0.join("site");
+    fs::create_dir_all(tree.join("build")).expect("build");
+    fs::write(tree.join("build/index.html"), b"page").expect("page");
+    std::os::unix::fs::symlink("build", tree.join("www")).expect("www");
+    let excluded = TransferRequest {
+        filter: filter(
+            &[(Exclude, "build/*")],
+            [&tree, Path::new("bucket/")],
+            format!("{}/", tree.display()).as_bytes(),
+        ),
+        ..request(&tree)
+    };
+    let (outcome, keys, _) = walk_in_mode(excluded, localfs::SymlinkMode::WithinRoot);
+    assert!(matches!(outcome, ProducerOutcome::WalkCompleted));
+    assert_eq!(keys, ["prefix/www/index.html"]);
 }

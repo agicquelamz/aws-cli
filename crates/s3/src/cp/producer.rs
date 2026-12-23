@@ -87,9 +87,6 @@ struct Walk<'a, L> {
     list: L,
     /// Whether the walk stopped on a link the symlink mode refuses.
     refused: std::cell::Cell<bool>,
-    /// The real paths of the folders entered, under a mode that follows
-    /// only some links ([`transfer::LinkPolicy::leaves_out_entered_folders`]).
-    entered: std::cell::RefCell<std::collections::HashSet<PathBuf>>,
 }
 impl<'a> Walk<'a, fn(&Path) -> io::Result<ReadDir>> {
     fn new(
@@ -103,7 +100,6 @@ impl<'a> Walk<'a, fn(&Path) -> io::Result<ReadDir>> {
             state,
             list: |path: &Path| localfs::invocation().read_dir(path),
             refused: std::cell::Cell::new(false),
-            entered: std::cell::RefCell::default(),
         }
     }
 }
@@ -121,8 +117,13 @@ impl Listed {
     }
 }
 
+/// A folder being listed. The walk's frames are the folder it lists and
+/// all its ancestors, outermost first.
 struct Frame {
     relative: PathBuf,
+    /// The folder's real path, under a mode that cuts link cycles
+    /// ([`transfer::LinkPolicy::cuts_link_cycles`]).
+    real: Option<PathBuf>,
     entries: Vec<Listed>,
     next: usize,
 }
@@ -218,7 +219,7 @@ impl<L: Fn(&Path) -> io::Result<ReadDir>> Walk<'_, L> {
             return self.skip(&local_path, SourceSkip::Missing).map(|()| None);
         };
         if metadata.is_dir() {
-            if let Some(frame) = self.enter_directory(relative, &local_path)? {
+            if let Some(frame) = self.enter_directory(relative, &local_path, frames)? {
                 frames.push(frame);
             }
             return Ok(None);
@@ -243,9 +244,10 @@ impl<L: Fn(&Path) -> io::Result<ReadDir>> Walk<'_, L> {
         &self,
         relative: PathBuf,
         local_path: &Path,
+        ancestors: &[Frame],
     ) -> Result<Option<Frame>, String> {
         let path = transfer::build_recursive_source_path(&self.request.local_root, &relative);
-        if self.drops(&path)? || self.links_to_entered(&path) {
+        if self.drops(&path)? || self.closes_cycle(&path, ancestors) {
             return Ok(None);
         }
         let skip = match (self.list)(&path) {
@@ -272,8 +274,15 @@ impl<L: Fn(&Path) -> io::Result<ReadDir>> Walk<'_, L> {
             }
         }
         entries.sort_by(|a, b| transfer::listing_order(a.listed_name(), b.listed_name()));
+        let real = self.request.links.cuts_link_cycles().then(|| {
+            localfs::realpath(&transfer::build_recursive_source_path(
+                &self.request.local_root,
+                &relative,
+            ))
+        });
         Ok(Frame {
             relative,
+            real,
             entries,
             next: 0,
         })
@@ -321,32 +330,24 @@ impl<L: Fn(&Path) -> io::Result<ReadDir>> Walk<'_, L> {
         })
     }
 
-    /// Whether the folder at `path` is a link to one the walk has entered,
-    /// which it leaves out as a loop; otherwise the folder is recorded as
-    /// entered. Only the modes that follow some links and not others
-    /// check: `follow` enters every link as upstream does, and `skip`
-    /// enters none.
+    /// Whether the folder at `path` is a link back to the folder being
+    /// listed or one of its ancestors in the walk (`ancestors`), which
+    /// would make the walk loop: it is left out. Only the modes that cut
+    /// link cycles check ([`transfer::LinkPolicy::cuts_link_cycles`]).
     ///
-    /// A mutual cycle (`a/to_b -> b`, `b/to_a -> a`) is cut at its second
-    /// link. A folder that is no link is always entered, even when a link
-    /// already led into it, so no file is left out; which spelling of a
-    /// folder two links lead to is listed depends on the walk's order.
-    fn links_to_entered(&self, path: &Path) -> bool {
-        if !self.request.links.leaves_out_entered_folders() {
+    /// A mutual cycle (`a/to_b -> b`, `b/to_a -> a`) is cut where it comes
+    /// back: `a/to_b/to_a` resolves to `a`, an ancestor. Two links to the
+    /// same folder, or a link to a folder listed elsewhere, are both
+    /// entered, as `follow` enters them, so every spelling keeps its keys.
+    fn closes_cycle(&self, path: &Path, ancestors: &[Frame]) -> bool {
+        if !self.request.links.cuts_link_cycles() {
             return false;
         }
-        let mut entered = self.entered.borrow_mut();
-        if entered.is_empty() {
-            entered.insert(localfs::realpath(&self.request.local_root));
-        }
         let real = localfs::realpath(path);
-        if entered.contains(&real)
+        ancestors
+            .iter()
+            .any(|frame| frame.real.as_deref() == Some(real.as_path()))
             && localfs::invocation().is_link(path, localfs::LinkTest::Symlink)
-        {
-            return true;
-        }
-        entered.insert(real);
-        false
     }
 
     fn skip(&self, path: &Path, skip: SourceSkip) -> Result<(), String> {
