@@ -10,6 +10,12 @@ use std::path::{Path, PathBuf};
 /// be told from an explicit one and never loosens the mode;
 /// `--no-follow-symlinks` leaves out every link, and under `error` still
 /// fails on one `error` refuses (see [`LinkPolicy::from_flag_and_mode`]).
+///
+/// A link named as the operand itself is judged against itself as the
+/// root, so it resolves inside it and every mode but `skip` follows it.
+/// The exceptions are a link to a folder under `follow-files`, and a
+/// broken link under `within-root` (left out) or `error` (refused); see
+/// [`localfs::SYMLINKS_ENV_VAR`] and [`LinkPolicy::drops_operand`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum LinkPolicy {
     /// Follow every link, upstream's default and `--follow-symlinks`.
