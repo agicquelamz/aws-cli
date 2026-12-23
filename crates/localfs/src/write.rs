@@ -226,14 +226,16 @@ impl LocalFs {
         }
     }
     fn open_atomic(&self, target: PathBuf, options: &WriteOptions) -> io::Result<Writer> {
-        let (file, temp) = create_temp_beside(&target)?;
+        let mode = fixed_mode(&target, options);
+        let (file, temp) = create_temp_beside(&target, mode.is_some())?;
         let pending = Pending {
             temp,
             target,
             committed: false,
         };
-        let mode = final_mode(&pending.target, options);
-        set_mode(&pending.temp, mode)?;
+        if let Some(mode) = mode {
+            set_handle_mode(&file, mode)?;
+        }
         Ok(Writer {
             file,
             atomic: Some(pending),
@@ -333,9 +335,12 @@ fn in_place_options(options: &WriteOptions, link_mode: LinkAtWriteTarget) -> Ope
     open
 }
 
-/// Creates a new temp file beside `target`, named `.<name>.<random>.tmp`,
-/// mode 0600.
-fn create_temp_beside(target: &Path) -> io::Result<(File, PathBuf)> {
+/// Creates a new temp file beside `target`, named `.<name>.<random>.tmp`.
+///
+/// With `private` it is created 0600, for a caller that sets its final
+/// mode on the handle; otherwise 0666 less the umask, which the kernel
+/// applies, so the process umask is never read or changed.
+fn create_temp_beside(target: &Path, private: bool) -> io::Result<(File, PathBuf)> {
     let directory = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -349,8 +354,10 @@ fn create_temp_beside(target: &Path) -> io::Result<(File, PathBuf)> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            open.mode(0o600);
+            open.mode(if private { 0o600 } else { 0o666 });
         }
+        #[cfg(not(unix))]
+        let _ = private;
         match open.open(&temp) {
             Ok(file) => return Ok((file, temp)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => last = error,
@@ -372,19 +379,20 @@ pub(crate) fn unique_suffix(attempt: u32) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// The mode an atomic write's file ends with: the explicit mode, else the
-/// existing target's (not a link's), else 0666 less the umask.
-fn final_mode(target: &Path, options: &WriteOptions) -> u32 {
+/// The mode an atomic write's file ends with, when one is fixed: the
+/// explicit mode, else the existing target's (not a link's). `None` leaves
+/// the mode the creation gave it, 0666 less the umask.
+fn fixed_mode(target: &Path, options: &WriteOptions) -> Option<u32> {
     if let Some(mode) = options.create_mode() {
-        return mode;
+        return Some(mode);
     }
     if options.preserve_mode
         && let Ok(metadata) = std::fs::symlink_metadata(target)
         && !metadata.is_symlink()
     {
-        return permission_bits(&metadata);
+        return Some(permission_bits(&metadata));
     }
-    0o666 & !umask()
+    None
 }
 
 #[cfg(unix)]
@@ -400,13 +408,20 @@ fn permission_bits(metadata: &std::fs::Metadata) -> u32 {
         0o666
     }
 }
-#[cfg(unix)]
-fn umask() -> u32 {
-    platform::umask()
-}
-#[cfg(not(unix))]
-fn umask() -> u32 {
-    0
+/// Sets the permission bits of the file `file` holds open, so no other
+/// file can take its name in between.
+fn set_handle_mode(file: &File, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut permissions = file.metadata()?.permissions();
+        permissions.set_readonly(mode & 0o222 == 0);
+        file.set_permissions(permissions)
+    }
 }
 
 fn set_mode(path: &Path, mode: u32) -> io::Result<()> {

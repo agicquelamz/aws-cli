@@ -142,15 +142,5 @@ pub(crate) fn try_lock(file: &File) -> io::Result<bool> {
     }
 }
 
-/// The process's file-creation mask.
-#[cfg(unix)]
-pub(crate) fn umask() -> u32 {
-    // SAFETY: umask only swaps the process mask; it is restored at once.
-    let mask = unsafe { libc::umask(0o022) };
-    // SAFETY: as above.
-    unsafe { libc::umask(mask) };
-    mask as u32
-}
-
 #[cfg(windows)]
 mod windows;

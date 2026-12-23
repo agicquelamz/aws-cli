@@ -229,6 +229,34 @@ fn an_atomic_write_keeps_the_mode_and_replaces_a_link_unless_asked_to_write_thro
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn an_atomic_write_of_a_new_file_gets_the_mode_a_created_file_gets() -> TestResult {
+    let scratch = Scratch::new()?;
+    let created = scratch.path("created");
+    File::create(&created)?;
+    let atomic = WriteOptions {
+        atomic: Some(true),
+        ..WriteOptions::default()
+    };
+    let fs = LocalFs::default();
+    let new = scratch.path("new");
+    write(&fs, &new, atomic, "x")?;
+    assert_eq!(mode_of(&new)?, mode_of(&created)?);
+    let explicit = scratch.path("explicit");
+    write(
+        &fs,
+        &explicit,
+        WriteOptions {
+            mode: Some(0o604),
+            ..atomic
+        },
+        "x",
+    )?;
+    assert_eq!(mode_of(&explicit)?, 0o604);
+    Ok(())
+}
+
 #[test]
 fn the_policy_can_make_writes_atomic_but_never_appends() -> TestResult {
     let scratch = Scratch::new()?;
