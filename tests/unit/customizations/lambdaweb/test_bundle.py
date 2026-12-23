@@ -31,7 +31,13 @@ from awscli.customizations.lambdaweb.exceptions import (
 )
 from awscli.customizations.lambdaweb.runtimes import nodejs
 from awscli.customizations.lambdaweb.runtimes.base import EntrySelection
-from awscli.localfs import FileSystemPolicy, LocalFS, SymlinkMode
+from awscli.localfs import (
+    FileSystemPolicy,
+    LocalFS,
+    PolicyViolation,
+    SymlinkMode,
+)
+from awscli.localfs import core as localfs_core
 from awscli.testutils import mock
 
 
@@ -1095,3 +1101,33 @@ def test_build_zip_honors_symlink_skip_policy(tmp_path):
         assert 'server.js' in names
     finally:
         os.unlink(path)
+
+
+@pytest.mark.skipif(
+    not localfs_core._FD_WALK, reason='descriptor-based walks are POSIX only'
+)
+def test_build_zip_refuses_a_file_swapped_for_a_link(tmp_path):
+    # The bundler's own link check runs before the read; in the strict
+    # modes build_zip checks the file it opens against the walk's entry.
+    src = _golden_tree(tmp_path)
+    outside = str(tmp_path / 'outside.js')
+    _write(outside, 'secret')
+    target = os.path.join(src, 'server.js')
+
+    class SwappingFS(LocalFS):
+        def is_file(self, path):
+            result = super().is_file(path)
+            if os.fspath(path) == target and not os.path.islink(target):
+                os.unlink(target)
+                os.symlink(outside, target)
+            return result
+
+    fs = SwappingFS(FileSystemPolicy(symlinks=SymlinkMode.SKIP))
+    with pytest.raises(PolicyViolation):
+        bundle.build_zip(
+            src,
+            None,
+            exclude_patterns=DEFAULT_EXCLUDE_PATTERNS,
+            include_hidden=False,
+            fs=fs,
+        )

@@ -10,7 +10,16 @@
 # distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF
 # ANY KIND, either express or implied. See the License for the specific
 # language governing permissions and limitations under the License.
-"""Glue between the s3 commands, s3transfer and ``awscli.localfs``."""
+"""Glue between the s3 commands, s3transfer and ``awscli.localfs``.
+
+The s3 commands keep their own listing (``FileGenerator``) and open files
+by path, so in the strict link modes (``skip``, ``within-root``,
+``error``) they are best effort against a concurrent writer: a link is
+judged when the folder is listed and again when the file is opened, but
+a folder or file swapped for a link between that check and the open is
+not detected. ``LocalFS.walk`` and ``build_zip``, which other commands
+use, check what they open against the listing on POSIX.
+"""
 
 import os
 import types

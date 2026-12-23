@@ -315,7 +315,9 @@ def _write_zip(
                 continue
             arcname = relpath
             bundled_paths.add(arcname)
-            yield full, arcname
+            # The entry, not its path: in the strict modes build_zip
+            # checks the file it opens against the walk's listing.
+            yield entry, arcname
 
     with fs.build_zip(
         None,

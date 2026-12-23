@@ -1670,6 +1670,12 @@ class Traversal:
     mode raises). On Windows, which has no ``dir_fd``, these modes are
     best-effort: links are judged from the listing, then opened by path.
     ``follow`` and ``follow-files`` always use the plain path-based walk.
+
+    The protection reaches a read only when the caller passes the
+    :class:`Entry` to :meth:`LocalFS.open_read` (or ``build_zip``); a
+    path string read later is opened by path. The s3 commands, which keep
+    their own listing, are best effort in the same way (see
+    ``awscli.customizations.s3.fsadapter``).
     """
 
     def __init__(
